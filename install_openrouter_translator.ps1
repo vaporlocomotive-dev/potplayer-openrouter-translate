@@ -6,18 +6,242 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-function Get-CanonicalPath {
+function Remove-TrailingDirectorySeparators {
 	param(
 		[string]$Path
 	)
 
-	$provider = $null
-	$drive = $null
-	$resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path.Trim(), [ref]$provider, [ref]$drive)
-	if ($null -eq $provider -or $provider.Name -ne "FileSystem") {
-		throw "Path must use the FileSystem provider: $Path"
+	if ([string]::IsNullOrEmpty($Path)) {
+		return $Path
 	}
-	return [System.IO.Path]::GetFullPath($resolvedPath)
+
+	$trimmed = $Path.TrimEnd('\', '/')
+	if ([string]::IsNullOrEmpty($trimmed)) {
+		return $Path
+	}
+
+	if ($trimmed -match '^[A-Za-z]:$') {
+		return "$trimmed\"
+	}
+
+	if ($trimmed -match '^\\\\[^\\]+\\[^\\]+$') {
+		return $trimmed
+	}
+
+	return $trimmed
+}
+
+function Assert-SafePathSyntax {
+	param(
+		[string]$Candidate,
+		[string]$OriginalPath,
+		[string]$Name
+	)
+
+	if ([string]::IsNullOrWhiteSpace($Candidate)) {
+		throw "$Name must not be empty."
+	}
+
+	if ($Candidate -match '[\x00-\x1F\x7F]') {
+		throw "$Name contains invalid control characters: $OriginalPath"
+	}
+
+	$invalidPathChars = [System.IO.Path]::GetInvalidPathChars()
+	if ($Candidate.IndexOfAny($invalidPathChars) -ge 0) {
+		throw "$Name contains invalid path characters: $OriginalPath"
+	}
+
+	$slashNormalized = $Candidate.Replace('/', '\')
+	if ($slashNormalized.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase) -or
+		$slashNormalized.StartsWith('\\.\', [System.StringComparison]::OrdinalIgnoreCase) -or
+		$slashNormalized -ieq '\\?' -or
+		$slashNormalized -ieq '\\.') {
+		throw "$Name must not use a Windows device or extended path prefix: $OriginalPath"
+	}
+
+	if ($Candidate.StartsWith("\\") -or $Candidate.StartsWith("//") -or $slashNormalized.StartsWith("\\")) {
+		throw "$Name must not be a UNC or network path: $OriginalPath"
+	}
+
+	if ($Candidate.IndexOf('*') -ge 0 -or $Candidate.IndexOf('?') -ge 0) {
+		throw "$Name must not contain wildcard characters: $OriginalPath"
+	}
+
+	$colonSearchStart = 0
+	if ($Candidate -match '^[A-Za-z]:') {
+		$colonSearchStart = 2
+	}
+	if ($Candidate.IndexOf(':', $colonSearchStart) -ge 0) {
+		throw "$Name must not contain colons outside a drive prefix (NTFS alternate data streams are not allowed): $OriginalPath"
+	}
+
+	$segments = $Candidate.Split([char[]]@('\', '/'))
+	for ($i = 0; $i -lt $segments.Length; $i++) {
+		$segment = $segments[$i]
+		if ([string]::IsNullOrEmpty($segment)) {
+			continue
+		}
+		if ($i -eq 0 -and $segment -match '^[A-Za-z]:(.*)$') {
+			$segment = $Matches[1]
+			if ([string]::IsNullOrEmpty($segment)) {
+				continue
+			}
+		}
+		if ($segment -eq "." -or $segment -eq "..") {
+			continue
+		}
+		if ($segment.EndsWith(".") -or $segment.EndsWith(" ")) {
+			throw "$Name contains a path segment ending with a dot or space: $OriginalPath"
+		}
+		if ($segment -match '^(CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3]|CONIN\$|CONOUT\$)([ ]*\..*)?$') {
+			throw "$Name contains a Windows reserved device name: $OriginalPath"
+		}
+	}
+}
+
+function Resolve-FileSystemPath {
+	param(
+		[string]$Path,
+		[string]$Name
+	)
+
+	if ([string]::IsNullOrWhiteSpace($Path)) {
+		throw "$Name must not be empty."
+	}
+
+	$trimmed = $Path.Trim()
+	if ($trimmed.EndsWith("\") -or $trimmed.EndsWith("/")) {
+		throw "$Name must be a file path, not a directory: $Path"
+	}
+
+	Assert-SafePathSyntax -Candidate $trimmed -OriginalPath $Path -Name $Name
+
+	[System.Management.Automation.ProviderInfo]$provider = $null
+	[System.Management.Automation.PSDriveInfo]$drive = $null
+	$resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($trimmed, [ref]$provider, [ref]$drive)
+	if ($null -eq $provider -or $provider.Name -ne "FileSystem" -or [string]::IsNullOrWhiteSpace($resolved)) {
+		throw "$Name must use the FileSystem provider: $Path"
+	}
+
+	Assert-SafePathSyntax -Candidate $resolved -OriginalPath $Path -Name $Name
+
+	$canonical = [System.IO.Path]::GetFullPath($resolved)
+	Assert-SafePathSyntax -Candidate $canonical -OriginalPath $Path -Name $Name
+
+	return Remove-TrailingDirectorySeparators -Path $canonical
+}
+
+function Assert-NoReparsePoint {
+	param(
+		[string]$Path,
+		[string]$Name
+	)
+
+	$cur = Remove-TrailingDirectorySeparators -Path $Path
+	while (-not [string]::IsNullOrWhiteSpace($cur)) {
+		$attrs = $null
+		if (Test-Path -LiteralPath $cur) {
+			$attrs = [System.IO.File]::GetAttributes($cur)
+		}
+		else {
+			try {
+				$attrs = [System.IO.File]::GetAttributes($cur)
+			}
+			catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+				$attrs = $null
+			}
+		}
+
+		if ($null -ne $attrs -and (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+			throw "$Name must not traverse or target a reparse point (symlink/junction): $cur"
+		}
+
+		$parent = [System.IO.Path]::GetDirectoryName($cur)
+		if ([string]::IsNullOrWhiteSpace($parent) -or [System.StringComparer]::OrdinalIgnoreCase.Equals($parent, $cur)) {
+			break
+		}
+		$cur = $parent
+	}
+}
+
+function Assert-NoFileAncestor {
+	param(
+		[string]$Path,
+		[string]$Name
+	)
+
+	$cur = [System.IO.Path]::GetDirectoryName((Remove-TrailingDirectorySeparators -Path $Path))
+	while (-not [string]::IsNullOrWhiteSpace($cur)) {
+		if (Test-Path -LiteralPath $cur -PathType Leaf) {
+			throw "$Name ancestor is a file, not a directory: $cur"
+		}
+
+		$parent = [System.IO.Path]::GetDirectoryName($cur)
+		if ([string]::IsNullOrWhiteSpace($parent) -or [System.StringComparer]::OrdinalIgnoreCase.Equals($parent, $cur)) {
+			break
+		}
+		$cur = $parent
+	}
+}
+
+function Get-BestEffortCollisionPath {
+	param(
+		[string]$Path
+	)
+
+	if ([string]::IsNullOrWhiteSpace($Path)) {
+		return ""
+	}
+
+	$candidate = $Path.Trim()
+	$slashNormalized = $candidate.Replace('/', '\')
+	if ($slashNormalized.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+		$candidate = '\\' + $slashNormalized.Substring(8)
+	}
+	elseif ($slashNormalized.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase) -or
+		$slashNormalized.StartsWith('\\.\', [System.StringComparison]::OrdinalIgnoreCase)) {
+		$candidate = $slashNormalized.Substring(4)
+	}
+
+	$candidate = Remove-TrailingDirectorySeparators -Path $candidate
+	if ([string]::IsNullOrWhiteSpace($candidate)) {
+		return ""
+	}
+
+	try {
+		[System.Management.Automation.ProviderInfo]$provider = $null
+		[System.Management.Automation.PSDriveInfo]$drive = $null
+		$resolved = $null
+		try {
+			$resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($candidate, [ref]$provider, [ref]$drive)
+		}
+		catch {
+			$resolved = $null
+			$provider = $null
+		}
+
+		if ($null -ne $provider) {
+			if ($provider.Name -ne "FileSystem") {
+				return ""
+			}
+			if (-not [string]::IsNullOrWhiteSpace($resolved)) {
+				$full = [System.IO.Path]::GetFullPath($resolved)
+				return Remove-TrailingDirectorySeparators -Path $full
+			}
+		}
+
+		if (-not [System.IO.Path]::IsPathRooted($candidate)) {
+			$cwd = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+			if (-not [string]::IsNullOrWhiteSpace($cwd)) {
+				$candidate = [System.IO.Path]::Combine($cwd, $candidate)
+			}
+		}
+		$full = [System.IO.Path]::GetFullPath($candidate)
+		return Remove-TrailingDirectorySeparators -Path $full
+	}
+	catch {
+		return $candidate
+	}
 }
 
 function Write-InstallLog {
@@ -27,8 +251,22 @@ function Write-InstallLog {
 	)
 
 	try {
+		Assert-NoReparsePoint -Path $Path -Name "LogPath"
+
+		if (Test-Path -LiteralPath $Path -PathType Container) {
+			throw "LogPath must be a file path, not a directory: $Path"
+		}
+
+		if (Test-Path -LiteralPath $Path -PathType Leaf) {
+			$attrs = [System.IO.File]::GetAttributes($Path)
+			$blockedMask = [System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System -bor [System.IO.FileAttributes]::ReparsePoint
+			if (($attrs -band $blockedMask) -ne 0) {
+				throw "Refusing to overwrite protected log file ($attrs): $Path"
+			}
+		}
+
 		$logDirectory = [System.IO.Path]::GetDirectoryName($Path)
-		if (-not [string]::IsNullOrWhiteSpace($logDirectory)) {
+		if (-not [string]::IsNullOrWhiteSpace($logDirectory) -and -not (Test-Path -LiteralPath $logDirectory -PathType Container)) {
 			[System.IO.Directory]::CreateDirectory($logDirectory) | Out-Null
 		}
 		Set-Content -LiteralPath $Path -Value $Lines -Encoding UTF8
@@ -38,37 +276,88 @@ function Write-InstallLog {
 	}
 }
 
-if ([string]::IsNullOrWhiteSpace($SourcePath)) {
-	$SourcePath = Join-Path -Path $PSScriptRoot -ChildPath "SubtitleTranslate - OpenRouter.as"
-}
-
-if ([string]::IsNullOrWhiteSpace($LogPath)) {
-	$LogPath = Join-Path -Path $PSScriptRoot -ChildPath "install_openrouter_translator.log"
-}
-
 $temporaryPath = ""
 $backupPath = ""
 $destinationExisted = $false
 $logPathValidated = $false
+$pathComparer = [System.StringComparer]::OrdinalIgnoreCase
 
 try {
-	if ([string]::IsNullOrWhiteSpace($DestinationPath)) {
-		throw "DestinationPath must not be empty."
+	if ([string]::IsNullOrWhiteSpace($LogPath)) {
+		$LogPath = Resolve-FileSystemPath -Path (Join-Path -Path $PSScriptRoot -ChildPath "install_openrouter_translator.log") -Name "LogPath"
 	}
-
-	$SourcePath = Get-CanonicalPath -Path $SourcePath
-	$DestinationPath = Get-CanonicalPath -Path $DestinationPath
-	$LogPath = Get-CanonicalPath -Path $LogPath
+	else {
+		$LogPath = Resolve-FileSystemPath -Path $LogPath -Name "LogPath"
+	}
 
 	if (Test-Path -LiteralPath $LogPath -PathType Container) {
 		throw "LogPath must be a file path, not a directory: $LogPath"
 	}
 
-	$pathComparer = [System.StringComparer]::OrdinalIgnoreCase
-	if ($pathComparer.Equals($SourcePath, $LogPath) -or $pathComparer.Equals($DestinationPath, $LogPath)) {
+	Assert-NoFileAncestor -Path $LogPath -Name "LogPath"
+	Assert-NoReparsePoint -Path $LogPath -Name "LogPath"
+
+	if (Test-Path -LiteralPath $LogPath -PathType Leaf) {
+		$logAttrs = [System.IO.File]::GetAttributes($LogPath)
+		$blockedLogMask = [System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System -bor [System.IO.FileAttributes]::ReparsePoint
+		if (($logAttrs -band $blockedLogMask) -ne 0) {
+			throw "Refusing to overwrite protected log file ($logAttrs): $LogPath"
+		}
+	}
+
+	$rawSourcePath = $SourcePath
+	$rawDestinationPath = $DestinationPath
+	$sourceError = $null
+	$destinationError = $null
+	$resolvedSourcePath = ""
+	$resolvedDestinationPath = ""
+
+	try {
+		if ([string]::IsNullOrWhiteSpace($SourcePath)) {
+			$resolvedSourcePath = Resolve-FileSystemPath -Path (Join-Path -Path $PSScriptRoot -ChildPath "SubtitleTranslate - OpenRouter.as") -Name "SourcePath"
+		}
+		else {
+			$resolvedSourcePath = Resolve-FileSystemPath -Path $SourcePath -Name "SourcePath"
+		}
+	}
+	catch {
+		$sourceError = $_.Exception.Message
+	}
+
+	try {
+		if ([string]::IsNullOrWhiteSpace($DestinationPath)) {
+			throw "DestinationPath must not be empty."
+		}
+		$resolvedDestinationPath = Resolve-FileSystemPath -Path $DestinationPath -Name "DestinationPath"
+	}
+	catch {
+		$destinationError = $_.Exception.Message
+	}
+
+	$sourceCollisionCandidate = if (-not [string]::IsNullOrWhiteSpace($resolvedSourcePath)) { $resolvedSourcePath } else { Get-BestEffortCollisionPath -Path $rawSourcePath }
+	$destinationCollisionCandidate = if (-not [string]::IsNullOrWhiteSpace($resolvedDestinationPath)) { $resolvedDestinationPath } else { Get-BestEffortCollisionPath -Path $rawDestinationPath }
+
+	if ((-not [string]::IsNullOrWhiteSpace($sourceCollisionCandidate) -and $pathComparer.Equals($sourceCollisionCandidate, $LogPath)) -or
+		(-not [string]::IsNullOrWhiteSpace($destinationCollisionCandidate) -and $pathComparer.Equals($destinationCollisionCandidate, $LogPath))) {
+		$logPathValidated = $false
 		throw "LogPath must not point to the source or destination file."
 	}
+
 	$logPathValidated = $true
+
+	if ($null -ne $sourceError) {
+		throw $sourceError
+	}
+
+	if ($null -ne $destinationError) {
+		throw $destinationError
+	}
+
+	$SourcePath = $resolvedSourcePath
+	$DestinationPath = $resolvedDestinationPath
+
+	Assert-NoReparsePoint -Path $SourcePath -Name "SourcePath"
+	Assert-NoReparsePoint -Path $DestinationPath -Name "DestinationPath"
 
 	if (Test-Path -LiteralPath $DestinationPath -PathType Container) {
 		throw "DestinationPath must be a file path, not a directory: $DestinationPath"
@@ -78,8 +367,8 @@ try {
 		throw "DestinationPath must end with .as: $DestinationPath"
 	}
 
-	$destinationDirectory = Split-Path -Path $DestinationPath -Parent
-	if (-not (Test-Path -LiteralPath $destinationDirectory -PathType Container)) {
+	$destinationDirectory = [System.IO.Path]::GetDirectoryName($DestinationPath)
+	if ([string]::IsNullOrWhiteSpace($destinationDirectory) -or -not (Test-Path -LiteralPath $destinationDirectory -PathType Container)) {
 		throw "PotPlayer translation extension directory not found: $destinationDirectory"
 	}
 
@@ -91,10 +380,26 @@ try {
 		throw "Source file not found: $SourcePath"
 	}
 
+	$sourceAttrs = [System.IO.File]::GetAttributes($SourcePath)
+	if ((($sourceAttrs -band [System.IO.FileAttributes]::Hidden) -ne 0) -or (($sourceAttrs -band [System.IO.FileAttributes]::System) -ne 0)) {
+		throw "Refusing to read Hidden or System source file: $SourcePath"
+	}
+
 	$destinationExisted = Test-Path -LiteralPath $DestinationPath -PathType Leaf
+	if ($destinationExisted) {
+		$destAttrsInitial = [System.IO.File]::GetAttributes($DestinationPath)
+		if ((($destAttrsInitial -band [System.IO.FileAttributes]::Hidden) -ne 0) -or (($destAttrsInitial -band [System.IO.FileAttributes]::System) -ne 0)) {
+			throw "Refusing to overwrite Hidden or System destination file: $DestinationPath"
+		}
+	}
+
 	$temporaryName = ".{0}.tmp-codex-{1}" -f ([System.IO.Path]::GetFileName($DestinationPath)), ([guid]::NewGuid().ToString("N"))
 	$temporaryPath = Join-Path -Path $destinationDirectory -ChildPath $temporaryName
-	Copy-Item -LiteralPath $SourcePath -Destination $temporaryPath
+	[System.IO.File]::Copy($SourcePath, $temporaryPath, $false)
+	$tempAttrs = [System.IO.File]::GetAttributes($temporaryPath)
+	if (($tempAttrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+		[System.IO.File]::SetAttributes($temporaryPath, ($tempAttrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+	}
 
 	$sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $SourcePath).Hash
 	$temporaryHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $temporaryPath).Hash
@@ -103,39 +408,82 @@ try {
 	}
 
 	if ($destinationExisted) {
+		Assert-NoReparsePoint -Path $DestinationPath -Name "DestinationPath"
+		$destAttrs = [System.IO.File]::GetAttributes($DestinationPath)
+		if ((($destAttrs -band [System.IO.FileAttributes]::Hidden) -ne 0) -or (($destAttrs -band [System.IO.FileAttributes]::System) -ne 0)) {
+			throw "Refusing to overwrite Hidden or System destination file: $DestinationPath"
+		}
+		$clearedReadOnly = $false
+		if (($destAttrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+			[System.IO.File]::SetAttributes($DestinationPath, ($destAttrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+			$clearedReadOnly = $true
+		}
+
 		$timestamp = Get-Date -Format "yyyyMMdd-HHmmssfff"
 		$backupSuffix = [guid]::NewGuid().ToString("N").Substring(0, 8)
-		$backupPath = "$DestinationPath.bak-codex-$timestamp-$backupSuffix"
-		Copy-Item -LiteralPath $DestinationPath -Destination $backupPath
-	}
+		$candidateBackupPath = "$DestinationPath.bak-codex-$timestamp-$backupSuffix"
 
-	try {
-		Move-Item -LiteralPath $temporaryPath -Destination $DestinationPath -Force
-		$temporaryPath = ""
-
-		$installedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $DestinationPath).Hash
-		if ($sourceHash -ne $installedHash) {
-			throw "Installed file verification failed."
-		}
-	}
-	catch {
-		$installError = $_.Exception.Message
 		try {
-			if ($destinationExisted -and (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
-				Copy-Item -LiteralPath $backupPath -Destination $DestinationPath -Force
+			[System.IO.File]::Replace($temporaryPath, $DestinationPath, $candidateBackupPath)
+		}
+		catch {
+			if ($clearedReadOnly) {
+				try { [System.IO.File]::SetAttributes($DestinationPath, $destAttrs) } catch {}
 			}
-			elseif (-not $destinationExisted -and (Test-Path -LiteralPath $DestinationPath -PathType Leaf)) {
-				Remove-Item -LiteralPath $DestinationPath -Force
+			throw
+		}
+
+		$temporaryPath = ""
+		$backupPath = $candidateBackupPath
+
+		try {
+			$installedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $DestinationPath).Hash
+			if ($sourceHash -ne $installedHash) {
+				throw "Installed file verification failed."
 			}
 		}
 		catch {
-			throw "Install failed: $installError Rollback also failed: $($_.Exception.Message)"
+			$verifyError = $_.Exception.Message
+			try {
+				if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
+					$rollbackDestAttrs = [System.IO.File]::GetAttributes($DestinationPath)
+					if (($rollbackDestAttrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+						[System.IO.File]::SetAttributes($DestinationPath, ($rollbackDestAttrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+					}
+				}
+				[System.IO.File]::Copy($backupPath, $DestinationPath, $true)
+			}
+			catch {
+				throw "Install failed: $verifyError Rollback also failed: $($_.Exception.Message)"
+			}
+			throw "Install failed and the previous state was restored from ${backupPath}: $verifyError"
 		}
+	}
+	else {
+		[System.IO.File]::Move($temporaryPath, $DestinationPath)
+		$temporaryPath = ""
 
-		throw "Install failed and the previous state was restored: $installError"
+		try {
+			$installedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $DestinationPath).Hash
+			if ($sourceHash -ne $installedHash) {
+				throw "Installed file verification failed."
+			}
+		}
+		catch {
+			$verifyError = $_.Exception.Message
+			try {
+				if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
+					Remove-Item -LiteralPath $DestinationPath -Force
+				}
+			}
+			catch {
+				throw "Install failed: $verifyError Rollback also failed: $($_.Exception.Message)"
+			}
+			throw "Install failed and the unverified destination file was removed: $verifyError"
+		}
 	}
 
-	$installed = Get-Item -LiteralPath $DestinationPath
+	$installed = Get-Item -LiteralPath $DestinationPath -Force
 	$lines = @(
 		"OK",
 		"Installed=$($installed.FullName)",
@@ -144,7 +492,7 @@ try {
 	)
 
 	if (-not [string]::IsNullOrWhiteSpace($backupPath)) {
-		$backup = Get-Item -LiteralPath $backupPath
+		$backup = Get-Item -LiteralPath $backupPath -Force
 		$lines += @(
 			"Backup=$($backup.FullName)",
 			"BackupLength=$($backup.Length)",

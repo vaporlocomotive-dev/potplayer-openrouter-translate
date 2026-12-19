@@ -12,7 +12,7 @@ This project is based on [potplayer-lmstudio-translate](https://github.com/hvboq
 - Accepts any OpenRouter chat model ID, or uses the account default when the model field is blank.
 - Sends the API key as a Bearer token from PotPlayer's login dialog instead of embedding it in source code.
 - Uses the current `max_completion_tokens` request field.
-- Preserves HTML tags and ASS/SSA override blocks with temporary placeholders.
+- Preserves HTML tags, ASS/SSA override blocks, and ASS inline escapes (`\N`, `\n`, `\h`) with temporary placeholders.
 - Detects explanatory wrappers, Markdown, URL-encoded output, and damaged placeholders and can retry within a configurable limit (once by default).
 - Caches repeated subtitles in memory to avoid duplicate API calls.
 - Optionally denies providers that collect data and/or requires Zero Data Retention endpoints.
@@ -119,7 +119,8 @@ int MaxCacheItems = 256;
 Notes:
 
 - Leave `DefaultModel` empty to use the OpenRouter account default when the login model field is also blank.
-- `ProtectSubtitleMarkup` protects up to 128 tags such as `<i>`, `</font>`, and `{\\an8}` before translation and restores them afterward. If a single subtitle exceeds that limit, the extension aborts the request instead of sending later tags unprotected.
+- `ProtectSubtitleMarkup` protects up to 128 markup segments—HTML tags (`<i>`, `</font>`), ASS/SSA override blocks (`{\an8}`), and ASS inline escapes (`\N` always, outside Windows/UNC paths unless the subtitle contains ASS/SSA override blocks; `\n` and `\h` in subtitles containing ASS/SSA override blocks `{\...}`)—before translation and restores them afterward. If a single subtitle exceeds that limit, the extension aborts the request instead of sending later markup unprotected.
+- `RequestTopP` sends `top_p` when set to a valid value in `(0, 1]`, omits `top_p` when left empty, and falls back to `0.9` for non-empty invalid or out-of-range values (such as `"0"`).
 - `EnableQualityRetry` can issue up to `MaxQualityRetries` extra billable requests when output formatting appears damaged (one by default, clamped to `0`–`5`).
 - `EnableSubtitleCache` reuses results for the same model, privacy settings, languages, and subtitle text until logout or extension reload (`MaxCacheItems` is clamped to `0`–`4096`).
 - Enable `DebugMode` only while troubleshooting. API errors can then appear as subtitle text; active API keys, `sk-or-...` keys, `Authorization` / `Proxy-Authorization` / `Bearer` credentials, URL userinfo, and secret query/header values are redacted.
@@ -141,7 +142,7 @@ Both options default to `false`. OpenRouter account-level privacy settings and e
 
 ### Optional App Attribution
 
-OpenRouter accepts optional `HTTP-Referer` and `X-OpenRouter-Title` headers. They are disabled by default because this repository has no confirmed public URL. To enable attribution, set both values to your real public project URL and title:
+OpenRouter accepts optional `HTTP-Referer` and `X-OpenRouter-Title` headers. They are disabled by default for explicit opt-in. Both values must use printable US-ASCII characters, and `AppReferer` must be an `http://` or `https://` URL without a `#fragment`. To enable attribution, set both values to your project URL and title:
 
 ```angelscript
 string AppReferer = "https://github.com/owner/repository";
@@ -196,7 +197,7 @@ Common OpenRouter errors include invalid credentials (`401`), insufficient credi
 
 ### Subtitle tags are changed or removed
 
-Keep `ProtectSubtitleMarkup = true`. The extension protects HTML tags and ASS/SSA override blocks with placeholders before sending the subtitle to the model.
+Keep `ProtectSubtitleMarkup = true`. The extension protects HTML tags, ASS/SSA override blocks, and ASS inline escapes (`\N`, `\n`, `\h`) with placeholders before sending the subtitle to the model.
 
 ## License
 
