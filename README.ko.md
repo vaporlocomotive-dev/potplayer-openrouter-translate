@@ -2,7 +2,7 @@
 
 [OpenRouter](https://openrouter.ai/) Chat Completions API를 사용하는 PotPlayer 실시간 자막 번역 확장입니다.
 
-이 프로젝트는 [potplayer-lmstudio-translate](https://github.com/hvboq/potplayer-lmstudio-translate)를 기반으로 만들었으며, 기존의 자막 태그 보호·품질 재시도·메모리 캐시 기능을 유지합니다.
+이 프로젝트는 [potplayer-lmstudio-translate](https://github.com/vaporlocomotive-dev/potplayer-lmstudio-translate)를 기반으로 만들었으며, 기존의 자막 태그 보호·품질 재시도·메모리 캐시 기능을 유지합니다.
 
 ## 주요 기능
 

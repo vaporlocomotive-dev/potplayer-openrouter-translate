@@ -744,7 +744,7 @@ bool IsSecretDelimiter(string ch)
 
 bool IsAuthScheme(string tokenLower)
 {
-	return tokenLower == "bearer" || tokenLower == "basic" || tokenLower == "token" || tokenLower == "apikey" || tokenLower == "digest";
+	return tokenLower == "bearer" || tokenLower == "basic" || tokenLower == "token" || tokenLower == "apikey" || tokenLower == "api-key" || tokenLower == "digest" || tokenLower == "aws4-hmac-sha256" || tokenLower == "hmac" || tokenLower == "negotiate" || tokenLower == "ntlm" || tokenLower == "oauth";
 }
 
 string ReplaceAllCaseInsensitive(string text, string needle, string replacement)
@@ -1049,7 +1049,8 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 			}
 		}
 
-		bool isDigest = false;
+		bool isMultiParamScheme = false;
+		bool allowMultiParamSemicolon = false;
 		if (preserveAuthScheme)
 		{
 			int schemeEnd = valueStart;
@@ -1076,9 +1077,10 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 							else break;
 						}
 
-						if (scheme == "digest")
+						if (scheme == "digest" || scheme == "aws4-hmac-sha256" || scheme == "oauth")
 						{
-							isDigest = true;
+							isMultiParamScheme = true;
+							allowMultiParamSemicolon = (scheme == "aws4-hmac-sha256");
 						}
 						else
 						{
@@ -1106,7 +1108,7 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 								}
 							}
 
-							if (!hadPostSchemeQuote && scheme != "basic")
+							if (!hadPostSchemeQuote && scheme != "basic" && scheme != "negotiate" && scheme != "ntlm")
 							{
 								int probeEnd = valueStart;
 								while (probeEnd < text.length())
@@ -1172,7 +1174,7 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 		}
 
 		int valueEnd = valueStart;
-		if (isDigest)
+		if (isMultiParamScheme)
 		{
 			string innerQuote = "";
 			while (valueEnd < text.length())
@@ -1225,7 +1227,7 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 					break;
 				}
 
-				if (ch == "}" || ch == "]" || ch == ">" || ch == ";") break;
+				if (ch == "}" || ch == "]" || ch == ">" || (ch == ";" && !allowMultiParamSemicolon)) break;
 
 				if (ch == "\"" || ch == "'")
 				{
@@ -1275,10 +1277,27 @@ string RedactUrlUserInfo(string text)
 
 	while (pos < text.length())
 	{
-		int schemeSep = text.find("://", pos);
-		if (schemeSep < 0) break;
+		int plainSep = text.find("://", pos);
+		int escapedSep = text.find(":\\/\\/", pos);
+		int schemeSep = -1;
+		int sepLen = 0;
 
-		int authorityStart = schemeSep + 3;
+		if (plainSep >= 0 && (escapedSep < 0 || plainSep < escapedSep))
+		{
+			schemeSep = plainSep;
+			sepLen = 3;
+		}
+		else if (escapedSep >= 0)
+		{
+			schemeSep = escapedSep;
+			sepLen = 5;
+		}
+		else
+		{
+			break;
+		}
+
+		int authorityStart = schemeSep + sepLen;
 		int authorityEnd = authorityStart;
 		while (authorityEnd < text.length())
 		{
@@ -1309,7 +1328,7 @@ string RedactUrlUserInfo(string text)
 			}
 		}
 
-		pos = authorityEnd > schemeSep ? authorityEnd : schemeSep + 3;
+		pos = authorityEnd > authorityStart ? authorityEnd : authorityStart;
 	}
 
 	return text;
@@ -1489,6 +1508,7 @@ int FindHtmlTagEnd(string text, int start)
 
 	int attrStart = i;
 	string quote = "";
+	string prevNonSpace = "";
 	bool hasEqualsOutsideQuotes = false;
 	while (i < len)
 	{
@@ -1500,7 +1520,7 @@ int FindHtmlTagEnd(string text, int start)
 		}
 		else
 		{
-			if (ch == "\"" || ch == "'") quote = ch;
+			if (ch == "\"" || (ch == "'" && prevNonSpace == "=")) quote = ch;
 			else if (ch == "=") hasEqualsOutsideQuotes = true;
 			else if (ch == "<") return -1;
 			else if (ch == ">")
@@ -1510,6 +1530,7 @@ int FindHtmlTagEnd(string text, int start)
 				return -1;
 			}
 		}
+		if (ch != " " && ch != "\t") prevNonSpace = ch;
 		i++;
 	}
 
@@ -2624,23 +2645,66 @@ string StripThinkBlocks(string text)
 	while (true)
 	{
 		string lower = ToAsciiLower(text);
-		int start = lower.find("<think>");
+		int thinkStart = lower.find("<think>");
+		int thinkEnd = thinkStart >= 0 ? lower.find("</think>", thinkStart + 7) : -1;
+		int thoughtStart = lower.find("<thought>");
+		int thoughtEnd = thoughtStart >= 0 ? lower.find("</thought>", thoughtStart + 9) : -1;
+
+		int start = -1;
+		int afterEnd = -1;
+		if (thinkEnd >= 0)
+		{
+			start = thinkStart;
+			afterEnd = thinkEnd + 8;
+		}
+		if (thoughtEnd >= 0 && (start < 0 || thoughtStart < start))
+		{
+			start = thoughtStart;
+			afterEnd = thoughtEnd + 10;
+		}
 		if (start < 0) break;
 
-		int end = lower.find("</think>", start + 7);
-		if (end < 0) break;
-
-		int afterEnd = end + 8;
 		string tail = afterEnd < text.length() ? text.substr(afterEnd) : "";
 		text = text.substr(0, start) + tail;
 	}
+
+	while (true)
+	{
+		string lower = ToAsciiLower(text);
+		int thinkOpen = lower.find("<think>");
+		int thoughtOpen = lower.find("<thought>");
+		int firstOpen = -1;
+		if (thinkOpen >= 0) firstOpen = thinkOpen;
+		if (thoughtOpen >= 0 && (firstOpen < 0 || thoughtOpen < firstOpen)) firstOpen = thoughtOpen;
+
+		int thinkClose = lower.find("</think>");
+		int thoughtClose = lower.find("</thought>");
+
+		int closeIdx = -1;
+		int closeLen = 0;
+		if (thinkClose >= 0 && (firstOpen < 0 || thinkClose < firstOpen))
+		{
+			closeIdx = thinkClose;
+			closeLen = 8;
+		}
+		if (thoughtClose >= 0 && (firstOpen < 0 || thoughtClose < firstOpen) && (closeIdx < 0 || thoughtClose < closeIdx))
+		{
+			closeIdx = thoughtClose;
+			closeLen = 10;
+		}
+		if (closeIdx < 0) break;
+
+		int afterClose = closeIdx + closeLen;
+		text = afterClose < text.length() ? text.substr(afterClose) : "";
+	}
+
 	return text;
 }
 
 bool HasUnclosedThinkBlock(string text)
 {
 	string lower = ToAsciiLower(text);
-	return lower.find("<think>") >= 0 || lower.find("</think>") >= 0;
+	return lower.find("<think>") >= 0 || lower.find("</think>") >= 0 || lower.find("<thought>") >= 0 || lower.find("</thought>") >= 0;
 }
 
 bool IsWhitespaceChar(string ch)

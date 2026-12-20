@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run AngelScript verification suite
+        run: |
+          python tests/verify_angelscript.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run PowerShell verification suite
+        run: |
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/verify_powershell.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run release ZIP smoke test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $smokeDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'release-smoke'
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File build_release.ps1 -OutputDir $smokeDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $zipPath = Join-Path -Path $smokeDir -ChildPath 'potplayer-openrouter-translate.zip'
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
+            throw "Missing release archive: $zipPath"
+          }
+
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $actual = @($archive.Entries | ForEach-Object { $_.FullName } | Sort-Object)
+          }
+          finally {
+            $archive.Dispose()
+          }
+
+          $expected = @(
+            'LICENSE',
+            'README.ko.md',
+            'README.md',
+            'SubtitleTranslate - OpenRouter.as',
+            'build_release.ps1',
+            'install_openrouter_translator.ps1'
+          ) | Sort-Object
+
+          if (($actual -join "`n") -cne ($expected -join "`n")) {
+            throw "Unexpected release archive entries: $($actual -join ', ')"
+          }
+
+          $leftovers = @(Get-ChildItem -LiteralPath $smokeDir -Force | Where-Object { $_.Name -ne 'potplayer-openrouter-translate.zip' })
+          if ($leftovers.Count -ne 0) {
+            throw "Unexpected leftover files in smoke output dir: $($leftovers.Name -join ', ')"
+          }
+
+          Write-Output "Release ZIP smoke test passed (6 exact entries, 0 leftovers)."

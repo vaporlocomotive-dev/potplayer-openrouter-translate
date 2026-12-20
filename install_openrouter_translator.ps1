@@ -6,6 +6,37 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Initialize-NativePathHelper {
+	if (-not ("PotPlayerOpenRouterInstallerNativePath" -as [type])) {
+		Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class PotPlayerOpenRouterInstallerNativePath {
+	[DllImport("kernel32.dll", EntryPoint = "GetLongPathNameW", CharSet = CharSet.Unicode, SetLastError = true)]
+	private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+	public static string TryGetLongPathName(string path) {
+		if (string.IsNullOrEmpty(path)) {
+			return path;
+		}
+		uint needed = GetLongPathNameW(path, null, 0);
+		if (needed == 0) {
+			return null;
+		}
+		StringBuilder sb = new StringBuilder((int)needed + 1);
+		uint written = GetLongPathNameW(path, sb, (uint)sb.Capacity);
+		if (written == 0 || written >= sb.Capacity) {
+			return null;
+		}
+		return sb.ToString();
+	}
+}
+"@
+	}
+}
+
 function Remove-TrailingDirectorySeparators {
 	param(
 		[string]$Path
@@ -184,6 +215,46 @@ function Assert-NoFileAncestor {
 	}
 }
 
+function Get-ComparablePath {
+	param(
+		[string]$Path
+	)
+
+	if ([string]::IsNullOrWhiteSpace($Path)) {
+		return ""
+	}
+
+	$full = Remove-TrailingDirectorySeparators -Path ([System.IO.Path]::GetFullPath($Path))
+	if ($full.StartsWith("\\")) {
+		return $full
+	}
+
+	Initialize-NativePathHelper
+
+	$tailSegments = New-Object System.Collections.Generic.List[string]
+	$cur = $full
+	while (-not [string]::IsNullOrWhiteSpace($cur)) {
+		$longCur = [PotPlayerOpenRouterInstallerNativePath]::TryGetLongPathName($cur)
+		if (-not [string]::IsNullOrEmpty($longCur)) {
+			$combined = $longCur
+			for ($i = $tailSegments.Count - 1; $i -ge 0; $i--) {
+				$combined = [System.IO.Path]::Combine($combined, $tailSegments[$i])
+			}
+			return Remove-TrailingDirectorySeparators -Path $combined
+		}
+
+		$leaf = [System.IO.Path]::GetFileName($cur)
+		$parent = [System.IO.Path]::GetDirectoryName($cur)
+		if ([string]::IsNullOrWhiteSpace($parent) -or [System.StringComparer]::OrdinalIgnoreCase.Equals($parent, $cur)) {
+			break
+		}
+		$tailSegments.Add($leaf)
+		$cur = $parent
+	}
+
+	return $full
+}
+
 function Get-BestEffortCollisionPath {
 	param(
 		[string]$Path
@@ -208,6 +279,10 @@ function Get-BestEffortCollisionPath {
 		return ""
 	}
 
+	if ($candidate.StartsWith("\\") -or $candidate.StartsWith("//")) {
+		return ""
+	}
+
 	try {
 		[System.Management.Automation.ProviderInfo]$provider = $null
 		[System.Management.Automation.PSDriveInfo]$drive = $null
@@ -226,7 +301,7 @@ function Get-BestEffortCollisionPath {
 			}
 			if (-not [string]::IsNullOrWhiteSpace($resolved)) {
 				$full = [System.IO.Path]::GetFullPath($resolved)
-				return Remove-TrailingDirectorySeparators -Path $full
+				return Get-ComparablePath -Path (Remove-TrailingDirectorySeparators -Path $full)
 			}
 		}
 
@@ -237,7 +312,7 @@ function Get-BestEffortCollisionPath {
 			}
 		}
 		$full = [System.IO.Path]::GetFullPath($candidate)
-		return Remove-TrailingDirectorySeparators -Path $full
+		return Get-ComparablePath -Path (Remove-TrailingDirectorySeparators -Path $full)
 	}
 	catch {
 		return $candidate
@@ -305,6 +380,8 @@ try {
 		}
 	}
 
+	$comparableLogPath = Get-ComparablePath -Path $LogPath
+
 	$rawSourcePath = $SourcePath
 	$rawDestinationPath = $DestinationPath
 	$sourceError = $null
@@ -334,11 +411,11 @@ try {
 		$destinationError = $_.Exception.Message
 	}
 
-	$sourceCollisionCandidate = if (-not [string]::IsNullOrWhiteSpace($resolvedSourcePath)) { $resolvedSourcePath } else { Get-BestEffortCollisionPath -Path $rawSourcePath }
-	$destinationCollisionCandidate = if (-not [string]::IsNullOrWhiteSpace($resolvedDestinationPath)) { $resolvedDestinationPath } else { Get-BestEffortCollisionPath -Path $rawDestinationPath }
+	$sourceCollisionCandidate = if (-not [string]::IsNullOrWhiteSpace($resolvedSourcePath)) { Get-ComparablePath -Path $resolvedSourcePath } else { Get-BestEffortCollisionPath -Path $rawSourcePath }
+	$destinationCollisionCandidate = if (-not [string]::IsNullOrWhiteSpace($resolvedDestinationPath)) { Get-ComparablePath -Path $resolvedDestinationPath } else { Get-BestEffortCollisionPath -Path $rawDestinationPath }
 
-	if ((-not [string]::IsNullOrWhiteSpace($sourceCollisionCandidate) -and $pathComparer.Equals($sourceCollisionCandidate, $LogPath)) -or
-		(-not [string]::IsNullOrWhiteSpace($destinationCollisionCandidate) -and $pathComparer.Equals($destinationCollisionCandidate, $LogPath))) {
+	if ((-not [string]::IsNullOrWhiteSpace($sourceCollisionCandidate) -and $pathComparer.Equals($sourceCollisionCandidate, $comparableLogPath)) -or
+		(-not [string]::IsNullOrWhiteSpace($destinationCollisionCandidate) -and $pathComparer.Equals($destinationCollisionCandidate, $comparableLogPath))) {
 		$logPathValidated = $false
 		throw "LogPath must not point to the source or destination file."
 	}
@@ -372,7 +449,9 @@ try {
 		throw "PotPlayer translation extension directory not found: $destinationDirectory"
 	}
 
-	if ($pathComparer.Equals($SourcePath, $DestinationPath)) {
+	$comparableSourcePath = Get-ComparablePath -Path $SourcePath
+	$comparableDestinationPath = Get-ComparablePath -Path $DestinationPath
+	if ($pathComparer.Equals($comparableSourcePath, $comparableDestinationPath)) {
 		throw "SourcePath and DestinationPath must be different files."
 	}
 
