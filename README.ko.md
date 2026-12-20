@@ -2,7 +2,7 @@
 
 [OpenRouter](https://openrouter.ai/) Chat Completions API를 사용하는 PotPlayer 실시간 자막 번역 확장입니다.
 
-이 프로젝트는 [potplayer-lmstudio-translate](https://github.com/hvboq/potplayer-lmstudio-translate)를 기반으로 만들었으며, 기존의 자막 태그 보호·품질 재시도·메모리 캐시 기능을 유지합니다.
+이 프로젝트는 [potplayer-lmstudio-translate](https://github.com/vaporlocomotive-dev/potplayer-lmstudio-translate)를 기반으로 만들었으며, 기존의 자막 태그 보호·품질 재시도·메모리 캐시 기능을 유지합니다.
 
 ## 주요 기능
 
@@ -11,7 +11,7 @@
 - 모델 칸을 비우면 OpenRouter 계정의 기본 모델 사용
 - API 키를 소스에 넣지 않고 PotPlayer 로그인 창에서 Bearer 토큰으로 입력
 - 최신 `max_completion_tokens` 요청 필드 사용
-- HTML 태그와 ASS/SSA 제어 블록을 임시 토큰으로 보호
+- HTML 태그, ASS/SSA 제어 블록, ASS 인라인 이스케이프(`\N`, `\n`, `\h`)를 임시 토큰으로 보호
 - 설명문, Markdown, URL 인코딩 출력, 손상된 보호 토큰을 감지해 설정한 횟수 안에서 재시도(기본 1회)
 - 반복 자막 메모리 캐시로 중복 호출과 비용 감소
 - 제공자 데이터 수집 거부와 Zero Data Retention(ZDR) 라우팅 선택 지원
@@ -63,7 +63,7 @@ SubtitleTranslate - OpenRouter.as.bak-codex-yyyyMMdd-HHmmssfff-xxxxxxxx
 ## PotPlayer에서 OpenRouter 설정
 
 1. <https://openrouter.ai/keys>에서 API 키를 만듭니다.
-2. PotPlayer에서 `OpenRouter translate` 자막 번역 확장을 선택합니다.
+2. PotPlayer에서 `OpenRouter 번역`(영문 환경에서는 `OpenRouter translate`) 자막 번역 확장을 선택합니다.
 3. 확장 로그인 창을 엽니다.
 4. 첫 번째 칸에 모델 ID를 입력합니다. OpenRouter 계정 기본 모델을 쓰려면 비워 둡니다.
 5. 두 번째 칸에 API 키를 입력합니다.
@@ -118,7 +118,8 @@ int MaxCacheItems = 256;
 설정 메모:
 
 - 로그인 창의 모델 칸과 `DefaultModel`을 모두 비우면 OpenRouter 계정 기본 모델을 사용합니다.
-- `ProtectSubtitleMarkup`은 `<i>`, `</font>`, `{\\an8}` 같은 태그를 한 자막당 최대 128개까지 번역 전에 보호하고 나중에 복원합니다. 한도를 넘으면 뒤쪽 태그를 보호 없이 보내지 않고 요청을 중단합니다.
+- `ProtectSubtitleMarkup`은 HTML 태그(`<i>`, `</font>`), ASS/SSA 제어 블록(`{\an8}`), ASS 인라인 이스케이프(`\N`은 Windows/UNC 경로 제외 — 단, 자막에 ASS/SSA 제어 블록이 있는 경우 포함 — 항상 보호, `\n`과 `\h`는 ASS/SSA 제어 블록(`{\...}`)이 포함된 자막에서 보호)를 한 자막당 최대 128개까지 번역 전에 보호하고 나중에 복원합니다. 한도를 넘으면 뒤쪽 마크업을 보호 없이 보내지 않고 요청을 중단합니다.
+- `RequestTopP`는 `(0, 1]` 범위의 유효한 값이면 `top_p`로 전송되고, 비워 두면 `top_p`를 생략하며, 비어 있지 않은 잘못된 값이나 범위 밖의 값(예: `"0"`)이면 기본값 `0.9`로 대체됩니다.
 - `EnableQualityRetry`는 출력 형식이 손상된 경우 최대 `MaxQualityRetries`번 추가 과금 가능한 요청을 보낼 수 있습니다(기본 1번, 최대 `5`회로 제한).
 - `EnableSubtitleCache`는 모델·개인정보 설정·언어·자막 원문이 같으면 로그아웃 또는 확장 재로드 전까지 기존 결과를 사용합니다(`MaxCacheItems`는 `0`–`4096` 범위로 제한).
 - `DebugMode`는 문제를 찾을 때만 켜세요. OpenRouter 오류가 자막으로 표시될 수 있으며, 활성 API 키·`sk-or-...` 키·`Authorization` / `Proxy-Authorization` / `Bearer` 인증 정보·URL 사용자 정보·비밀 쿼리/헤더 값은 `[REDACTED]`로 가립니다.
@@ -140,7 +141,7 @@ bool RequireZeroDataRetention = true;
 
 ### 선택적 앱 귀속
 
-OpenRouter는 선택적인 `HTTP-Referer`, `X-OpenRouter-Title` 헤더를 지원합니다. 이 저장소에는 아직 확인된 공개 URL이 없으므로 기본값에서는 보내지 않습니다. 귀속을 사용하려면 실제 공개 프로젝트 URL과 제목을 입력하세요.
+OpenRouter는 선택적인 `HTTP-Referer`, `X-OpenRouter-Title` 헤더를 지원합니다. 명시적으로 선택해 사용할 수 있도록 기본값에서는 비활성화되어 있습니다. 두 값 모두 출력 가능한 US-ASCII 문자만 허용되며, `AppReferer`는 `#fragment`가 없는 `http://` 또는 `https://` URL이어야 합니다. 귀속을 사용하려면 프로젝트 URL과 제목을 입력하세요.
 
 ```angelscript
 string AppReferer = "https://github.com/owner/repository";
@@ -195,7 +196,7 @@ zip에는 다음 파일이 들어갑니다.
 
 ### 자막 태그가 바뀌거나 사라질 때
 
-`ProtectSubtitleMarkup = true`를 유지하세요. HTML 태그와 ASS/SSA 제어 블록을 임시 토큰으로 바꾼 뒤 번역하고 원래 값으로 복원합니다.
+`ProtectSubtitleMarkup = true`를 유지하세요. HTML 태그, ASS/SSA 제어 블록, ASS 인라인 이스케이프(`\N`, `\n`, `\h`)를 임시 토큰으로 바꾼 뒤 번역하고 원래 값으로 복원합니다.
 
 ## 라이선스
 

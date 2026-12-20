@@ -1,0 +1,883 @@
+<#
+.SYNOPSIS
+Evidence-first TDD verification suite for build_release.ps1 and install_openrouter_translator.ps1.
+Runs exclusively against isolated temporary directories and cleans up all temp artifacts.
+#>
+
+$ErrorActionPreference = "Stop"
+
+$RepoDir = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+$BuildScript = Join-Path -Path $RepoDir -ChildPath "build_release.ps1"
+$InstallScript = Join-Path -Path $RepoDir -ChildPath "install_openrouter_translator.ps1"
+$BaseTemp = $(if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }).TrimEnd('\', '/')
+if ($BaseTemp -match '^[A-Za-z]:$') {
+	$BaseTemp = "$BaseTemp\"
+}
+
+$Results = New-Object System.Collections.Generic.List[object]
+
+function Add-Result {
+	param(
+		[string]$Group,
+		[string]$Name,
+		[bool]$Passed,
+		[string]$Detail = ""
+	)
+	$Results.Add([pscustomobject]@{
+		Group  = $Group
+		Name   = $Name
+		Passed = $Passed
+		Detail = $Detail
+	})
+}
+
+function Invoke-ScriptIsolated {
+	param(
+		[string]$ScriptPath,
+		[hashtable]$Params = @{},
+		[int]$TimeoutMs = 30000,
+		[string]$SetLocation = ""
+	)
+
+	$payloadObj = [pscustomobject]@{
+		ScriptPath  = $ScriptPath
+		Params      = $Params
+		SetLocation = $SetLocation
+	}
+	$payloadJson = $payloadObj | ConvertTo-Json -Depth 4 -Compress
+	$payloadB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payloadJson))
+
+	$wrapperCode = @"
+`$ErrorActionPreference = 'Stop'
+`$ProgressPreference = 'SilentlyContinue'
+`$json = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$payloadB64'))
+`$obj = `$json | ConvertFrom-Json
+if (-not [string]::IsNullOrWhiteSpace([string]`$obj.SetLocation)) {
+	Set-Location -LiteralPath ([string]`$obj.SetLocation)
+}
+`$p = @{}
+if (`$null -ne `$obj.Params) {
+	foreach (`$prop in `$obj.Params.PSObject.Properties) {
+		`$p[`$prop.Name] = [string]`$prop.Value
+	}
+}
+& `$obj.ScriptPath @p
+if (`$null -ne `$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }
+exit 0
+"@
+	$encodedCmd = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($wrapperCode))
+
+	$psi = New-Object System.Diagnostics.ProcessStartInfo
+	$psi.FileName = "powershell.exe"
+	$psi.Arguments = "-NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand $encodedCmd"
+	$psi.UseShellExecute = $false
+	$psi.RedirectStandardOutput = $true
+	$psi.RedirectStandardError = $true
+	$psi.CreateNoWindow = $true
+	$psi.WorkingDirectory = $BaseTemp
+
+	$proc = New-Object System.Diagnostics.Process
+	$proc.StartInfo = $psi
+	$null = $proc.Start()
+	$stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+	$stderrTask = $proc.StandardError.ReadToEndAsync()
+	$exited = $proc.WaitForExit($TimeoutMs)
+	if (-not $exited) {
+		try { $proc.Kill() } catch {}
+		return [pscustomobject]@{
+			ExitCode = -999
+			StdOut   = ""
+			StdErr   = "Timed out after ${TimeoutMs}ms"
+			Combined = "Timed out after ${TimeoutMs}ms"
+		}
+	}
+	$proc.WaitForExit()
+	$stdout = $stdoutTask.GetAwaiter().GetResult()
+	$stderr = $stderrTask.GetAwaiter().GetResult()
+	return [pscustomobject]@{
+		ExitCode = $proc.ExitCode
+		StdOut   = $stdout
+		StdErr   = $stderr
+		Combined = ($stdout + "`n" + $stderr).Trim()
+	}
+}
+
+function Remove-TempTreeSafe {
+	param([string]$RootPath)
+	if ([string]::IsNullOrWhiteSpace($RootPath)) { return }
+	if (-not [System.IO.Directory]::Exists($RootPath)) { return }
+
+	# First pass: delete any directory or file reparse points (junctions/symlinks) without following targets
+	$stack = New-Object System.Collections.Generic.Stack[string]
+	$allDirs = New-Object System.Collections.Generic.List[string]
+	$stack.Push($RootPath)
+	while ($stack.Count -gt 0) {
+		$cur = $stack.Pop()
+		$allDirs.Add($cur)
+		try {
+			foreach ($f in [System.IO.Directory]::GetFiles($cur)) {
+				try {
+					$fa = [System.IO.File]::GetAttributes($f)
+					if (($fa -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+						[System.IO.File]::Delete($f)
+					}
+				}
+				catch {}
+			}
+			foreach ($sub in [System.IO.Directory]::GetDirectories($cur)) {
+				$attr = [System.IO.File]::GetAttributes($sub)
+				if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+					[System.IO.Directory]::Delete($sub, $false)
+				}
+				else {
+					$stack.Push($sub)
+				}
+			}
+		}
+		catch {}
+	}
+
+	# Second pass: clear ReadOnly / Hidden / System attributes and delete regular files and directories
+	for ($i = $allDirs.Count - 1; $i -ge 0; $i--) {
+		$d = $allDirs[$i]
+		try {
+			foreach ($f in [System.IO.Directory]::GetFiles($d)) {
+				try {
+					$fa = [System.IO.File]::GetAttributes($f)
+					if (($fa -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+						[System.IO.File]::Delete($f)
+					}
+					else {
+						[System.IO.File]::SetAttributes($f, [System.IO.FileAttributes]::Normal)
+						[System.IO.File]::Delete($f)
+					}
+				}
+				catch {}
+			}
+			[System.IO.File]::SetAttributes($d, [System.IO.FileAttributes]::Normal)
+			[System.IO.Directory]::Delete($d, $false)
+		}
+		catch {}
+	}
+}
+
+$TempRoot = Join-Path -Path $BaseTemp -ChildPath ("potplayer-ps-verify-" + [guid]::NewGuid().ToString("N"))
+[System.IO.Directory]::CreateDirectory($TempRoot) | Out-Null
+
+# Snapshot repo dist/ and log existence before running
+$RepoDistExisted = Test-Path -LiteralPath (Join-Path $RepoDir "dist")
+$RepoLogExisted = Test-Path -LiteralPath (Join-Path $RepoDir "install_openrouter_translator.log")
+
+try {
+	# ========================================================================
+	# 1. PowerShell 5.1 AST Parse Checks
+	# ========================================================================
+	foreach ($scriptItem in @(@("build_release.ps1", $BuildScript), @("install_openrouter_translator.ps1", $InstallScript))) {
+		$tokens = $null
+		$parseErrors = $null
+		$null = [System.Management.Automation.Language.Parser]::ParseFile($scriptItem[1], [ref]$tokens, [ref]$parseErrors)
+		$errText = if ($parseErrors.Count -gt 0) { ($parseErrors | ForEach-Object { $_.Message }) -join "; " } else { "" }
+		Add-Result "AST" "Parse $($scriptItem[0]) with 0 errors" ($parseErrors.Count -eq 0) $errText
+	}
+
+	# Helper fixture paths
+	$baseDir = Join-Path $TempRoot "base"
+	$srcDir = Join-Path $baseDir "src"
+	$destDir = Join-Path $baseDir "dest"
+	$logDir = Join-Path $baseDir "logs"
+	[System.IO.Directory]::CreateDirectory($srcDir) | Out-Null
+	[System.IO.Directory]::CreateDirectory($destDir) | Out-Null
+	[System.IO.Directory]::CreateDirectory($logDir) | Out-Null
+
+	$sampleSrc = Join-Path $srcDir "source.as"
+	[System.IO.File]::WriteAllText($sampleSrc, "// sample source`n", [System.Text.UTF8Encoding]::new($false))
+
+	# ========================================================================
+	# 2. D1: Path Syntax & Trailing Separators (install_openrouter_translator.ps1)
+	# ========================================================================
+	$d1Idx = 0
+	function New-D1Dest {
+		$script:d1Idx++
+		$d = Join-Path $TempRoot ("d1-case-" + $script:d1Idx)
+		[System.IO.Directory]::CreateDirectory($d) | Out-Null
+		return $d
+	}
+
+	# 2.1 \\?\<SourcePath>
+	$caseDir = New-D1Dest
+	$r = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "\\?\$sampleSrc"
+		DestinationPath = (Join-Path $caseDir "out.as")
+		LogPath         = (Join-Path $caseDir "install.log")
+	}
+	Add-Result "D1-Install" "Reject extended-length path \\?\<SourcePath>" ($r.ExitCode -ne 0) ("exit=$($r.ExitCode), out=$($r.Combined)")
+
+	# 2.2 //?/<SourcePath>
+	$caseDir = New-D1Dest
+	$slashSrc = $sampleSrc -replace "\\", "/"
+	$r = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "//?/$slashSrc"
+		DestinationPath = (Join-Path $caseDir "out.as")
+		LogPath         = (Join-Path $caseDir "install.log")
+	}
+	Add-Result "D1-Install" "Reject forward-slash device path //?/<SourcePath>" ($r.ExitCode -ne 0) ("exit=$($r.ExitCode), out=$($r.Combined)")
+
+	# 2.3 \\.\NUL
+	$caseDir = New-D1Dest
+	$r = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = (Join-Path $caseDir "out.as")
+		LogPath         = "\\.\NUL"
+	}
+	Add-Result "D1-Install" "Reject device path \\.\NUL as LogPath" ($r.ExitCode -ne 0) ("exit=$($r.ExitCode), out=$($r.Combined)")
+
+	# 2.4 CON.as (DOS reserved device name)
+	$caseDir = New-D1Dest
+	$r = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = (Join-Path $caseDir "CON.as")
+		LogPath         = (Join-Path $caseDir "install.log")
+	}
+	$conRejected = ($r.ExitCode -ne 0) -and ($r.Combined -match "reserved|device|invalid|unsupported|not allowed")
+	Add-Result "D1-Install" "Reject reserved DOS device name CON.as cleanly" $conRejected ("exit=$($r.ExitCode), out=$($r.Combined)")
+
+	# 2.5 <path>:ads (NTFS Alternate Data Stream)
+	$caseDir = New-D1Dest
+	$adsHostLog = Join-Path $caseDir "host.log"
+	[System.IO.File]::WriteAllText($adsHostLog, "clean", [System.Text.UTF8Encoding]::new($false))
+	$r = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = (Join-Path $caseDir "out.as")
+		LogPath         = "${adsHostLog}:ads"
+	}
+	$adsRejected = ($r.ExitCode -ne 0) -and ($r.Combined -match "stream|alternate|colon|invalid|unsupported|not allowed")
+	Add-Result "D1-Install" "Reject NTFS ADS path <path>:ads with validation error" $adsRejected ("exit=$($r.ExitCode), out=$($r.Combined)")
+
+	# 2.6 Wildcards * and ?
+	$caseDir = New-D1Dest
+	$r1 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = (Join-Path $caseDir "sub*.as")
+		LogPath         = (Join-Path $caseDir "install.log")
+	}
+	$r2 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = (Join-Path $caseDir "sub?.as")
+		LogPath         = (Join-Path $caseDir "install.log")
+	}
+	$wcOk = ($r1.ExitCode -ne 0) -and ($r2.ExitCode -ne 0) -and ($r1.Combined -match "wildcard|invalid|character") -and ($r2.Combined -match "wildcard|invalid|character")
+	Add-Result "D1-Install" "Reject wildcard paths (* and ?) with validation error" $wcOk ("* exit=$($r1.ExitCode) out=$($r1.Combined) | ? exit=$($r2.ExitCode) out=$($r2.Combined)")
+
+	# 2.7 Trailing-dot segment (e.g. dir.\out.as)
+	$caseDir = New-D1Dest
+	$dotSub = Join-Path $caseDir "sub"
+	[System.IO.Directory]::CreateDirectory($dotSub) | Out-Null
+	$rDotDir = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = (Join-Path $caseDir "sub.\out.as")
+		LogPath         = (Join-Path $caseDir "install.log")
+	}
+	Add-Result "D1-Install" "Reject trailing-dot path segment (sub.\out.as)" ($rDotDir.ExitCode -ne 0) ("exit=$($rDotDir.ExitCode), out=$($rDotDir.Combined)")
+
+	# 2.8 UNC path \\server\share\file.as
+	$caseDir = New-D1Dest
+	$rUnc = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = "\\server\share\file.as"
+		LogPath         = (Join-Path $caseDir "install.log")
+	} -TimeoutMs 15000
+	$uncRejected = ($rUnc.ExitCode -ne 0) -and ($rUnc.ExitCode -ne -999) -and ($rUnc.Combined -match "UNC|network|local|drive|unsupported|invalid|not allowed")
+	Add-Result "D1-Install" "Reject UNC path \\server\share\file.as explicitly" $uncRejected ("exit=$($rUnc.ExitCode), out=$($rUnc.Combined)")
+
+	# 2.9 Trailing backslash on LogPath, SourcePath, DestinationPath
+	$caseDir = New-D1Dest
+	$srcCopyForTrail = Join-Path $caseDir "src_guard.as"
+	[System.IO.File]::WriteAllText($srcCopyForTrail, "GUARD_SOURCE_DATA", [System.Text.UTF8Encoding]::new($false))
+	$rTrailLog = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $srcCopyForTrail
+		DestinationPath = (Join-Path $caseDir "out.as")
+		LogPath         = "$srcCopyForTrail\"
+	}
+	$srcUnchanged1 = ([System.IO.File]::ReadAllText($srcCopyForTrail) -eq "GUARD_SOURCE_DATA")
+	Add-Result "D1-Install" "Reject trailing backslash on LogPath (and preserve SourcePath)" (($rTrailLog.ExitCode -ne 0) -and $srcUnchanged1 -and ($rTrailLog.Combined -match "trailing|separator|directory|file path|invalid")) ("exit=$($rTrailLog.ExitCode), unchanged=$srcUnchanged1, out=$($rTrailLog.Combined)")
+
+	$caseDir = New-D1Dest
+	$rTrailSrc = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "$sampleSrc\"
+		DestinationPath = (Join-Path $caseDir "out.as")
+		LogPath         = (Join-Path $caseDir "install.log")
+	}
+	Add-Result "D1-Install" "Reject trailing backslash on SourcePath cleanly" (($rTrailSrc.ExitCode -ne 0) -and ($rTrailSrc.Combined -match "trailing|separator|directory|file path|invalid")) ("exit=$($rTrailSrc.ExitCode), out=$($rTrailSrc.Combined)")
+
+	$caseDir = New-D1Dest
+	$rTrailDst = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = ((Join-Path $caseDir "out.as") + "\")
+		LogPath         = (Join-Path $caseDir "install.log")
+	}
+	Add-Result "D1-Install" "Reject trailing backslash on DestinationPath cleanly" (($rTrailDst.ExitCode -ne 0) -and ($rTrailDst.Combined -match "trailing|separator|directory|file path|invalid")) ("exit=$($rTrailDst.ExitCode), out=$($rTrailDst.Combined)")
+
+	# 2.10 File-as-parent of LogPath (must fail AND NOT overwrite SourcePath)
+	$caseDir = New-D1Dest
+	$srcParentGuard = Join-Path $caseDir "src_as_parent.as"
+	[System.IO.File]::WriteAllText($srcParentGuard, "SACRED_SOURCE", [System.Text.UTF8Encoding]::new($false))
+	$rFileParent = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $srcParentGuard
+		DestinationPath = (Join-Path $caseDir "out.as")
+		LogPath         = (Join-Path $srcParentGuard "child.log")
+	}
+	$srcUnchanged2 = ([System.IO.File]::ReadAllText($srcParentGuard) -eq "SACRED_SOURCE")
+	Add-Result "D1-Install" "Reject file-as-parent of LogPath and preserve SourcePath" (($rFileParent.ExitCode -ne 0) -and $srcUnchanged2) ("exit=$($rFileParent.ExitCode), unchanged=$srcUnchanged2, out=$($rFileParent.Combined)")
+
+	# ========================================================================
+	# 3. D1: Path Syntax & Trailing Separators (build_release.ps1)
+	# ========================================================================
+	$b1Dir = Join-Path $TempRoot "build-d1-ext"
+	[System.IO.Directory]::CreateDirectory($b1Dir) | Out-Null
+	$r = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = "\\?\$b1Dir" }
+	$bExtRej = ($r.ExitCode -ne 0) -and ($r.Combined -match "extended|device|prefix|invalid|unsupported|not allowed|OutputDir")
+	Add-Result "D1-Build" "Reject extended-length path \\?\... in OutputDir cleanly" $bExtRej ("exit=$($r.ExitCode), out=$($r.Combined)")
+
+	$r = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = "\\.\NUL" }
+	$devRej = ($r.ExitCode -ne 0) -and ($r.Combined -match "device|reserved|invalid|unsupported|not allowed|FileSystem|path")
+	Add-Result "D1-Build" "Reject device path \\.\NUL in OutputDir" $devRej ("exit=$($r.ExitCode), out=$($r.Combined)")
+
+	$r = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = "HKCU:\Software" }
+	Add-Result "D1-Build" "Reject non-FileSystem provider HKCU:\Software" ($r.ExitCode -ne 0) ("exit=$($r.ExitCode), out=$($r.Combined)")
+
+	$r = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = (Join-Path $TempRoot "out*") }
+	$bWcOk = ($r.ExitCode -ne 0) -and ($r.Combined -match "wildcard|invalid|character")
+	Add-Result "D1-Build" "Reject wildcard in OutputDir with validation error" $bWcOk ("exit=$($r.ExitCode), out=$($r.Combined)")
+
+	$existingFileForBuild = Join-Path $TempRoot "not_a_dir.txt"
+	[System.IO.File]::WriteAllText($existingFileForBuild, "file", [System.Text.UTF8Encoding]::new($false))
+	$r = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = "$existingFileForBuild\" }
+	$trailFileMsgOk = ($r.ExitCode -ne 0) -and ($r.Combined -match "directory path, not a file|not a directory|file, not a directory") -and ($r.Combined -notmatch "because a file or directory with the same name already exists")
+	Add-Result "D1-Build" "Trailing backslash on OutputDir pointing to existing file gives clear file-not-directory error" $trailFileMsgOk ("exit=$($r.ExitCode), out=$($r.Combined)")
+
+	# ========================================================================
+	# 4. D2: Reparse Points (Directory Junctions + Optional File Symlink)
+	# ========================================================================
+	$juncTarget = Join-Path $TempRoot "junc-target"
+	$juncLink = Join-Path $TempRoot "junc-link"
+	[System.IO.Directory]::CreateDirectory($juncTarget) | Out-Null
+	$juncSrcFile = Join-Path $juncTarget "source.as"
+	[System.IO.File]::WriteAllText($juncSrcFile, "// junction target source`n", [System.Text.UTF8Encoding]::new($false))
+
+	$prevEap = $ErrorActionPreference
+	$ErrorActionPreference = "Continue"
+	$mkOutput = cmd /c "mklink /J `"$juncLink`" `"$juncTarget`"" 2>&1
+	$mkExit = $LASTEXITCODE
+	$ErrorActionPreference = $prevEap
+	$juncCreated = ($mkExit -eq 0) -and ([System.IO.Directory]::Exists($juncLink))
+	Add-Result "D2-Setup" "Create temp directory junction via mklink /J" $juncCreated ($mkOutput -join " ")
+
+	if ($juncCreated) {
+		# Junction at LogPath ancestor
+		$caseDir = New-D1Dest
+		$r = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+			SourcePath      = $sampleSrc
+			DestinationPath = (Join-Path $caseDir "out.as")
+			LogPath         = (Join-Path $juncLink "evil.log")
+		}
+		$noLogLeak = -not (Test-Path -LiteralPath (Join-Path $juncTarget "evil.log"))
+		Add-Result "D2-Reparse" "Install rejects junction at LogPath ancestor" (($r.ExitCode -ne 0) -and $noLogLeak) ("exit=$($r.ExitCode), noLeak=$noLogLeak, out=$($r.Combined)")
+
+		# Junction at DestinationPath ancestor
+		$caseDir = New-D1Dest
+		$r = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+			SourcePath      = $sampleSrc
+			DestinationPath = (Join-Path $juncLink "out.as")
+			LogPath         = (Join-Path $caseDir "install.log")
+		}
+		$noDestLeak = -not (Test-Path -LiteralPath (Join-Path $juncTarget "out.as"))
+		Add-Result "D2-Reparse" "Install rejects junction at DestinationPath ancestor" (($r.ExitCode -ne 0) -and $noDestLeak) ("exit=$($r.ExitCode), noLeak=$noDestLeak, out=$($r.Combined)")
+
+		# Junction at SourcePath ancestor
+		$caseDir = New-D1Dest
+		$r = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+			SourcePath      = (Join-Path $juncLink "source.as")
+			DestinationPath = (Join-Path $caseDir "out.as")
+			LogPath         = (Join-Path $caseDir "install.log")
+		}
+		Add-Result "D2-Reparse" "Install rejects junction at SourcePath ancestor" ($r.ExitCode -ne 0) ("exit=$($r.ExitCode), out=$($r.Combined)")
+
+		# Junction at build_release OutputDir
+		$r = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = $juncLink }
+		$noZipLeak = -not (Test-Path -LiteralPath (Join-Path $juncTarget "potplayer-openrouter-translate.zip"))
+		Add-Result "D2-Reparse" "Build rejects junction at OutputDir" (($r.ExitCode -ne 0) -and $noZipLeak) ("exit=$($r.ExitCode), noLeak=$noZipLeak, out=$($r.Combined)")
+	}
+
+	# Probe optional file symlink support (runs when elevated, e.g. GitHub Actions windows-latest)
+	$symTarget = Join-Path $TempRoot "sym-target.as"
+	$symLink = Join-Path $TempRoot "sym-link.as"
+	[System.IO.File]::WriteAllText($symTarget, "// symlink target`n", [System.Text.UTF8Encoding]::new($false))
+	$symCreated = $false
+	try {
+		New-Item -ItemType SymbolicLink -Path $symLink -Value $symTarget -ErrorAction Stop | Out-Null
+		if ([System.IO.File]::Exists($symLink)) {
+			$symAttrs = [System.IO.File]::GetAttributes($symLink)
+			$symCreated = (($symAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+		}
+	}
+	catch {
+		$symCreated = $false
+	}
+
+	if ($symCreated) {
+		try {
+			$caseDir = New-D1Dest
+			$rSymSrc = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+				SourcePath      = $symLink
+				DestinationPath = (Join-Path $caseDir "out.as")
+				LogPath         = (Join-Path $caseDir "install.log")
+			}
+			Add-Result "D2-Reparse" "Install rejects file symlink at SourcePath" ($rSymSrc.ExitCode -ne 0) ("exit=$($rSymSrc.ExitCode), out=$($rSymSrc.Combined)")
+
+			$caseDir = New-D1Dest
+			$rSymDst = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+				SourcePath      = $sampleSrc
+				DestinationPath = $symLink
+				LogPath         = (Join-Path $caseDir "install.log")
+			}
+			$symTargetIntactDst = ([System.IO.File]::ReadAllText($symTarget) -eq "// symlink target`n")
+			Add-Result "D2-Reparse" "Install rejects file symlink at DestinationPath without modifying target" (
+				($rSymDst.ExitCode -ne 0) -and $symTargetIntactDst
+			) ("exit=$($rSymDst.ExitCode), intact=$symTargetIntactDst, out=$($rSymDst.Combined)")
+
+			$caseDir = New-D1Dest
+			$rSymLog = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+				SourcePath      = $sampleSrc
+				DestinationPath = (Join-Path $caseDir "out.as")
+				LogPath         = $symLink
+			}
+			$symTargetIntactLog = ([System.IO.File]::ReadAllText($symTarget) -eq "// symlink target`n")
+			Add-Result "D2-Reparse" "Install rejects file symlink at LogPath without modifying target" (
+				($rSymLog.ExitCode -ne 0) -and $symTargetIntactLog
+			) ("exit=$($rSymLog.ExitCode), intact=$symTargetIntactLog, out=$($rSymLog.Combined)")
+		}
+		finally {
+			if ([System.IO.File]::Exists($symLink)) {
+				try { [System.IO.File]::Delete($symLink) } catch {}
+			}
+		}
+	}
+	else {
+		Write-Host "NOTE [D2-Reparse]: Unprivileged file symlink creation not permitted on this host; directory junction tests covered reparse-point checks."
+	}
+
+	# ========================================================================
+	# 5. D3: Atomic Replace, Attributes, Early Logging, Build Smoke
+	# ========================================================================
+
+	# 5.1 Locked DestinationPath (FileShare::Read -- allows backup read while blocking overwrite, AND FileShare::None)
+	$lockDir1 = New-D1Dest
+	$lockedDest1 = Join-Path $lockDir1 "SubtitleTranslate - OpenRouter.as"
+	[System.IO.File]::WriteAllText($lockedDest1, "ORIGINAL_LOCKED_CONTENT", [System.Text.UTF8Encoding]::new($false))
+	$lockStream1 = [System.IO.File]::Open($lockedDest1, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+	try {
+		$rLock1 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+			SourcePath      = $sampleSrc
+			DestinationPath = $lockedDest1
+			LogPath         = (Join-Path $lockDir1 "install.log")
+		}
+	}
+	finally {
+		$lockStream1.Close()
+		$lockStream1.Dispose()
+	}
+	$orphanBaks1 = @(Get-ChildItem -LiteralPath $lockDir1 -Force | Where-Object { $_.Name -like "*.bak-codex-*" -or $_.Name -like "*.tmp-codex-*" })
+	$origPreserved1 = ([System.IO.File]::ReadAllText($lockedDest1) -eq "ORIGINAL_LOCKED_CONTENT")
+	$noRollbackFail1 = ($rLock1.Combined -notmatch "Rollback also failed")
+	Add-Result "D3-Atomic" "Read-locked DestinationPath (FileShare::Read) fails cleanly with no orphan backups and no rollback failure" (
+		($rLock1.ExitCode -ne 0) -and ($orphanBaks1.Count -eq 0) -and $origPreserved1 -and $noRollbackFail1
+	) ("exit=$($rLock1.ExitCode), orphans=$($orphanBaks1.Count), preserved=$origPreserved1, noRollbackFail=$noRollbackFail1, out=$($rLock1.Combined)")
+
+	$lockDir2 = New-D1Dest
+	$lockedDest2 = Join-Path $lockDir2 "SubtitleTranslate - OpenRouter.as"
+	[System.IO.File]::WriteAllText($lockedDest2, "ORIGINAL_LOCKED_CONTENT_2", [System.Text.UTF8Encoding]::new($false))
+	$lockStream2 = [System.IO.File]::Open($lockedDest2, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+	try {
+		$rLock2 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+			SourcePath      = $sampleSrc
+			DestinationPath = $lockedDest2
+			LogPath         = (Join-Path $lockDir2 "install.log")
+		}
+	}
+	finally {
+		$lockStream2.Close()
+		$lockStream2.Dispose()
+	}
+	$orphanBaks2 = @(Get-ChildItem -LiteralPath $lockDir2 -Force | Where-Object { $_.Name -like "*.bak-codex-*" -or $_.Name -like "*.tmp-codex-*" })
+	$origPreserved2 = ([System.IO.File]::ReadAllText($lockedDest2) -eq "ORIGINAL_LOCKED_CONTENT_2")
+	$noRollbackFail2 = ($rLock2.Combined -notmatch "Rollback also failed")
+	Add-Result "D3-Atomic" "Exclusively-locked DestinationPath (FileShare::None) fails cleanly with no orphan backups and no rollback failure" (
+		($rLock2.ExitCode -ne 0) -and ($orphanBaks2.Count -eq 0) -and $origPreserved2 -and $noRollbackFail2
+	) ("exit=$($rLock2.ExitCode), orphans=$($orphanBaks2.Count), preserved=$origPreserved2, noRollbackFail=$noRollbackFail2, out=$($rLock2.Combined)")
+
+	# 5.2 ReadOnly on existing $zipPath -> build_release replaces cleanly
+	$roBuildDir = Join-Path $TempRoot "build-ro"
+	[System.IO.Directory]::CreateDirectory($roBuildDir) | Out-Null
+	$roZip = Join-Path $roBuildDir "potplayer-openrouter-translate.zip"
+	[System.IO.File]::WriteAllText($roZip, "old zip", [System.Text.UTF8Encoding]::new($false))
+	[System.IO.File]::SetAttributes($roZip, [System.IO.FileAttributes]::ReadOnly)
+	$rRoBuild = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = $roBuildDir }
+	Add-Result "D3-Attributes" "Build replaces existing ReadOnly zip cleanly" ($rRoBuild.ExitCode -eq 0) ("exit=$($rRoBuild.ExitCode), out=$($rRoBuild.Combined)")
+
+	# 5.3 ReadOnly on existing $DestinationPath -> installer replaces cleanly
+	$roInstDir = New-D1Dest
+	$roDest = Join-Path $roInstDir "SubtitleTranslate - OpenRouter.as"
+	[System.IO.File]::WriteAllText($roDest, "old readonly", [System.Text.UTF8Encoding]::new($false))
+	[System.IO.File]::SetAttributes($roDest, [System.IO.FileAttributes]::ReadOnly)
+	$rRoInst = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = $roDest
+		LogPath         = (Join-Path $roInstDir "install.log")
+	}
+	$roReplaced = ($rRoInst.ExitCode -eq 0) -and ([System.IO.File]::ReadAllText($roDest) -eq "// sample source`n")
+	Add-Result "D3-Attributes" "Install replaces existing ReadOnly DestinationPath cleanly" $roReplaced ("exit=$($rRoInst.ExitCode), out=$($rRoInst.Combined)")
+
+	# 5.4 Hidden on existing $zipPath -> refused cleanly without ItemNotFoundException
+	$hidBuildDir = Join-Path $TempRoot "build-hidden"
+	[System.IO.Directory]::CreateDirectory($hidBuildDir) | Out-Null
+	$hidZip = Join-Path $hidBuildDir "potplayer-openrouter-translate.zip"
+	[System.IO.File]::WriteAllText($hidZip, "HIDDEN_ZIP_GUARD", [System.Text.UTF8Encoding]::new($false))
+	[System.IO.File]::SetAttributes($hidZip, [System.IO.FileAttributes]::Hidden)
+	$rHidBuild = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = $hidBuildDir }
+	$hidZipGuard = ([System.IO.File]::ReadAllText($hidZip) -eq "HIDDEN_ZIP_GUARD")
+	$noNotFound1 = ($rHidBuild.Combined -notmatch "ItemNotFound|Cannot find path")
+	Add-Result "D3-Attributes" "Build refuses existing Hidden zip cleanly without ItemNotFoundException" (
+		($rHidBuild.ExitCode -ne 0) -and $hidZipGuard -and $noNotFound1
+	) ("exit=$($rHidBuild.ExitCode), guard=$hidZipGuard, noNotFound=$noNotFound1, out=$($rHidBuild.Combined)")
+
+	# 5.5 Hidden on existing $DestinationPath -> refused cleanly without ItemNotFoundException
+	$hidInstDir = New-D1Dest
+	$hidDest = Join-Path $hidInstDir "SubtitleTranslate - OpenRouter.as"
+	[System.IO.File]::WriteAllText($hidDest, "HIDDEN_DEST_GUARD", [System.Text.UTF8Encoding]::new($false))
+	[System.IO.File]::SetAttributes($hidDest, [System.IO.FileAttributes]::Hidden)
+	$rHidDest = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = $hidDest
+		LogPath         = (Join-Path $hidInstDir "install.log")
+	}
+	$hidDestGuard = ([System.IO.File]::ReadAllText($hidDest) -eq "HIDDEN_DEST_GUARD")
+	$noNotFound2 = ($rHidDest.Combined -notmatch "ItemNotFound|Cannot find path")
+	Add-Result "D3-Attributes" "Install refuses existing Hidden DestinationPath cleanly without ItemNotFoundException" (
+		($rHidDest.ExitCode -ne 0) -and $hidDestGuard -and $noNotFound2
+	) ("exit=$($rHidDest.ExitCode), guard=$hidDestGuard, noNotFound=$noNotFound2, out=$($rHidDest.Combined)")
+
+	# 5.6 Hidden on existing $LogPath -> refused cleanly
+	$hidLogDir = New-D1Dest
+	$hidLog = Join-Path $hidLogDir "install.log"
+	[System.IO.File]::WriteAllText($hidLog, "HIDDEN_LOG_GUARD", [System.Text.UTF8Encoding]::new($false))
+	[System.IO.File]::SetAttributes($hidLog, [System.IO.FileAttributes]::Hidden)
+	$rHidLog = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = (Join-Path $hidLogDir "out.as")
+		LogPath         = $hidLog
+	}
+	$hidLogGuard = ([System.IO.File]::ReadAllText($hidLog) -eq "HIDDEN_LOG_GUARD")
+	Add-Result "D3-Attributes" "Install refuses existing Hidden LogPath cleanly" (
+		($rHidLog.ExitCode -ne 0) -and $hidLogGuard
+	) ("exit=$($rHidLog.ExitCode), guard=$hidLogGuard, out=$($rHidLog.Combined)")
+
+	# 5.7 ReadOnly on existing $LogPath -> refused cleanly
+	$roLogDir = New-D1Dest
+	$roLog = Join-Path $roLogDir "install.log"
+	[System.IO.File]::WriteAllText($roLog, "READONLY_LOG_GUARD", [System.Text.UTF8Encoding]::new($false))
+	[System.IO.File]::SetAttributes($roLog, [System.IO.FileAttributes]::ReadOnly)
+	$rRoLog = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = (Join-Path $roLogDir "out.as")
+		LogPath         = $roLog
+	}
+	$roLogGuard = ([System.IO.File]::ReadAllText($roLog) -eq "READONLY_LOG_GUARD")
+	Add-Result "D3-Attributes" "Install refuses existing ReadOnly LogPath cleanly" (
+		($rRoLog.ExitCode -ne 0) -and $roLogGuard
+	) ("exit=$($rRoLog.ExitCode), guard=$roLogGuard, out=$($rRoLog.Combined)")
+
+	# 5.8 Hidden on existing $SourcePath -> refused cleanly
+	$hidSrcDir = New-D1Dest
+	$hidSrc = Join-Path $hidSrcDir "hidden_src.as"
+	[System.IO.File]::WriteAllText($hidSrc, "// hidden src`n", [System.Text.UTF8Encoding]::new($false))
+	[System.IO.File]::SetAttributes($hidSrc, [System.IO.FileAttributes]::Hidden)
+	$rHidSrc = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $hidSrc
+		DestinationPath = (Join-Path $hidSrcDir "out.as")
+		LogPath         = (Join-Path $hidSrcDir "install.log")
+	}
+	$hidSrcRej = ($rHidSrc.ExitCode -ne 0) -and ($rHidSrc.Combined -match "hidden|system|attribute|refus|unsupported|not allowed")
+	Add-Result "D3-Attributes" "Install refuses Hidden SourcePath cleanly" $hidSrcRej ("exit=$($rHidSrc.ExitCode), out=$($rHidSrc.Combined)")
+
+	# 5.9 Early logging on early failures
+	$earlyDir = New-D1Dest
+	$earlyLog1 = Join-Path $earlyDir "early1.log"
+	$rEarly1 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = ""
+		LogPath         = $earlyLog1
+	}
+	$log1Ok = ($rEarly1.ExitCode -ne 0) -and (Test-Path -LiteralPath $earlyLog1 -PathType Leaf) -and ((Get-Content -LiteralPath $earlyLog1 -First 1) -eq "ERROR")
+	Add-Result "D3-EarlyLog" "Early failure (DestinationPath='') writes ERROR to LogPath" $log1Ok ("exit=$($rEarly1.ExitCode), exists=$(Test-Path -LiteralPath $earlyLog1), out=$($rEarly1.Combined)")
+
+	$earlyLog2 = Join-Path $earlyDir "early2.log"
+	$rEarly2 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "Registry::HKLM\Software"
+		DestinationPath = (Join-Path $earlyDir "out.as")
+		LogPath         = $earlyLog2
+	}
+	$log2Ok = ($rEarly2.ExitCode -ne 0) -and (Test-Path -LiteralPath $earlyLog2 -PathType Leaf) -and ((Get-Content -LiteralPath $earlyLog2 -First 1) -eq "ERROR")
+	Add-Result "D3-EarlyLog" "Early failure (SourcePath=Registry::HKLM\Software) writes ERROR to LogPath" $log2Ok ("exit=$($rEarly2.ExitCode), exists=$(Test-Path -LiteralPath $earlyLog2), out=$($rEarly2.Combined)")
+
+	# 5.10 build_release.ps1 smoke test with [brackets] in OutputDir + zip entry check + replacement
+	$bracketDir = Join-Path $TempRoot "release [v1] out"
+	$rSmoke1 = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = $bracketDir }
+	$smokeZip = Join-Path $bracketDir "potplayer-openrouter-translate.zip"
+	$expectedEntries = @(
+		"LICENSE",
+		"README.ko.md",
+		"README.md",
+		"SubtitleTranslate - OpenRouter.as",
+		"build_release.ps1",
+		"install_openrouter_translator.ps1"
+	) | Sort-Object
+
+	$smoke1Ok = $false
+	$smoke1Detail = "exit=$($rSmoke1.ExitCode), out=$($rSmoke1.Combined)"
+	if ($rSmoke1.ExitCode -eq 0 -and (Test-Path -LiteralPath $smokeZip -PathType Leaf)) {
+		Add-Type -AssemblyName System.IO.Compression
+		Add-Type -AssemblyName System.IO.Compression.FileSystem
+		$arch = [System.IO.Compression.ZipFile]::OpenRead($smokeZip)
+		try {
+			$actualEntries = @($arch.Entries | ForEach-Object { $_.FullName } | Sort-Object)
+		}
+		finally {
+			$arch.Dispose()
+		}
+		$leftovers = @(Get-ChildItem -LiteralPath $bracketDir -Force | Where-Object { $_.Name -ne "potplayer-openrouter-translate.zip" })
+		if ((($actualEntries -join "`n") -ceq ($expectedEntries -join "`n")) -and ($leftovers.Count -eq 0)) {
+			$smoke1Ok = $true
+		}
+		else {
+			$smoke1Detail = "entries=[$($actualEntries -join ', ')], leftovers=$($leftovers.Count)"
+		}
+	}
+	Add-Result "D3-BuildSmoke" "Build succeeds in [brackets] OutputDir with exact 6 entries and no temp leftovers" $smoke1Ok $smoke1Detail
+
+	# Second run on same [brackets] dir to test existing-zip replacement & temp cleanup
+	$rSmoke2 = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = $bracketDir }
+	$smoke2Ok = $false
+	$smoke2Detail = "exit=$($rSmoke2.ExitCode), out=$($rSmoke2.Combined)"
+	if ($rSmoke2.ExitCode -eq 0 -and (Test-Path -LiteralPath $smokeZip -PathType Leaf)) {
+		$leftovers2 = @(Get-ChildItem -LiteralPath $bracketDir -Force | Where-Object { $_.Name -ne "potplayer-openrouter-translate.zip" })
+		$smoke2Ok = ($leftovers2.Count -eq 0)
+		if (-not $smoke2Ok) { $smoke2Detail = "leftovers=$($leftovers2.Count)" }
+	}
+	Add-Result "D3-BuildSmoke" "Build replaces existing zip in [brackets] OutputDir cleanly with no leftovers" $smoke2Ok $smoke2Detail
+
+	# ========================================================================
+	# 6. Adversarial Diff Review Regressions
+	# ========================================================================
+
+	# 6.1 Premature $logPathValidated = $true collision protection
+	$collDir1 = New-D1Dest
+	$collDest1 = Join-Path $collDir1 "guarded_dest.as"
+	[System.IO.File]::WriteAllText($collDest1, "GUARD_DEST_COLLISION", [System.Text.UTF8Encoding]::new($false))
+	$rColl1 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "Registry::HKLM"
+		DestinationPath = $collDest1
+		LogPath         = $collDest1
+	}
+	$coll1Intact = ([System.IO.File]::ReadAllText($collDest1) -eq "GUARD_DEST_COLLISION")
+	Add-Result "Adv-LogCollision" "Early failure with LogPath==DestinationPath fails without overwriting DestinationPath" (
+		($rColl1.ExitCode -ne 0) -and $coll1Intact
+	) ("exit=$($rColl1.ExitCode), intact=$coll1Intact, out=$($rColl1.Combined)")
+
+	$collDir2 = New-D1Dest
+	$collSrc2 = Join-Path $collDir2 "guarded_src.as"
+	[System.IO.File]::WriteAllText($collSrc2, "GUARD_SRC_COLLISION", [System.Text.UTF8Encoding]::new($false))
+	$rColl2 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "\\?\$collSrc2"
+		DestinationPath = (Join-Path $collDir2 "out.as")
+		LogPath         = $collSrc2
+	}
+	$coll2Intact = ([System.IO.File]::ReadAllText($collSrc2) -eq "GUARD_SRC_COLLISION")
+	Add-Result "Adv-LogCollision" "Early failure with SourcePath=\\?\<file> and LogPath==<file> fails without overwriting SourcePath" (
+		($rColl2.ExitCode -ne 0) -and $coll2Intact
+	) ("exit=$($rColl2.ExitCode), intact=$coll2Intact, out=$($rColl2.Combined)")
+
+	# 6.2 ReadOnly $SourcePath upgrade over existing $DestinationPath
+	$roSrcDir = New-D1Dest
+	$roSrcFile = Join-Path $roSrcDir "readonly_src.as"
+	$roSrcDest = Join-Path $roSrcDir "SubtitleTranslate - OpenRouter.as"
+	$roSrcLog = Join-Path $roSrcDir "install.log"
+	[System.IO.File]::WriteAllText($roSrcFile, "// readonly source v2`n", [System.Text.UTF8Encoding]::new($false))
+	[System.IO.File]::SetAttributes($roSrcFile, [System.IO.FileAttributes]::ReadOnly)
+	[System.IO.File]::WriteAllText($roSrcDest, "// previous dest v1`n", [System.Text.UTF8Encoding]::new($false))
+	$rRoSrc = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $roSrcFile
+		DestinationPath = $roSrcDest
+		LogPath         = $roSrcLog
+	}
+	$roSrcBackups = @(Get-ChildItem -LiteralPath $roSrcDir -Force | Where-Object { $_.Name -like "SubtitleTranslate - OpenRouter.as.bak-codex-*" })
+	$roSrcUpdated = ([System.IO.File]::ReadAllText($roSrcDest) -eq "// readonly source v2`n")
+	$roSrcBakValid = ($roSrcBackups.Count -eq 1) -and ([System.IO.File]::ReadAllText($roSrcBackups[0].FullName) -eq "// previous dest v1`n")
+	Add-Result "Adv-ReadOnlySrc" "Install upgrades existing DestinationPath from ReadOnly SourcePath and creates backup cleanly" (
+		($rRoSrc.ExitCode -eq 0) -and $roSrcUpdated -and $roSrcBakValid
+	) ("exit=$($rRoSrc.ExitCode), updated=$roSrcUpdated, backups=$($roSrcBackups.Count), bakValid=$roSrcBakValid, out=$($rRoSrc.Combined)")
+
+	# 6.3 Drive-relative dot path in build_release.ps1 (stays strictly under $TempRoot because child WorkingDirectory = $BaseTemp)
+	$tempDrive = [System.IO.Path]::GetPathRoot($TempRoot).Substring(0, 2)
+	$tempLeaf = [System.IO.Path]::GetFileName($TempRoot)
+	$driveRelOut = "$tempDrive.\$tempLeaf\drive-rel-out"
+	$expectedRelZip = Join-Path $TempRoot "drive-rel-out\potplayer-openrouter-translate.zip"
+	$rDriveRel = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = $driveRelOut }
+	$driveRelOk = ($rDriveRel.ExitCode -eq 0) -and (Test-Path -LiteralPath $expectedRelZip -PathType Leaf)
+	Add-Result "Adv-DriveRel" "Build succeeds with drive-relative dot path ($driveRelOut)" $driveRelOk ("exit=$($rDriveRel.ExitCode), zipExists=$(Test-Path -LiteralPath $expectedRelZip), out=$($rDriveRel.Combined)")
+
+	# 6.4 Windows reserved device name variants (CON .as, COM<U+00B9>.as, CONIN$.as, CONOUT$.as)
+	$reservedVariants = @(
+		@("CON .as", "CON .as"),
+		@("COM1-superscript.as (COM\u00B9.as)", ("COM" + [char]0x00B9 + ".as")),
+		@("CONIN$.as", "CONIN$.as"),
+		@("CONOUT$.as", "CONOUT$.as")
+	)
+	foreach ($rv in $reservedVariants) {
+		$rvLabel = $rv[0]
+		$rvName = $rv[1]
+		$caseDir = New-D1Dest
+		$rRv = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+			SourcePath      = $sampleSrc
+			DestinationPath = (Join-Path $caseDir $rvName)
+			LogPath         = (Join-Path $caseDir "install.log")
+		}
+		$rvRejected = ($rRv.ExitCode -ne 0) -and ($rRv.Combined -match "reserved|device|invalid|unsupported|not allowed")
+		Add-Result "Adv-ReservedDevice" "Install rejects reserved device variant '$rvLabel' upfront" $rvRejected ("exit=$($rRv.ExitCode), out=$($rRv.Combined)")
+	}
+
+	# 6.5 Final delta collision regressions: drive-relative (Set-Location != CurrentDirectory) & FileSystem:: provider-qualified
+	$deltaDir1 = New-D1Dest
+	$deltaTarget1 = Join-Path $deltaDir1 "target.as"
+	[System.IO.File]::WriteAllText($deltaTarget1, "GUARD_DRIVE_REL_TARGET", [System.Text.UTF8Encoding]::new($false))
+	$deltaDrive1 = [System.IO.Path]::GetPathRoot($deltaDir1).Substring(0, 2)
+	$rDelta1 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "${deltaDrive1}target.as\"
+		DestinationPath = (Join-Path $deltaDir1 "out.as")
+		LogPath         = "target.as"
+	} -SetLocation $deltaDir1
+	$delta1Intact = ([System.IO.File]::ReadAllText($deltaTarget1) -eq "GUARD_DRIVE_REL_TARGET")
+	Add-Result "Delta-LogCollision" "Drive-relative ${deltaDrive1}target.as\ vs LogPath 'target.as' (Set-Location != CurrentDirectory) fails without overwriting target" (
+		($rDelta1.ExitCode -ne 0) -and $delta1Intact
+	) ("exit=$($rDelta1.ExitCode), intact=$delta1Intact, out=$($rDelta1.Combined)")
+
+	$deltaDir2 = New-D1Dest
+	$deltaTarget2 = Join-Path $deltaDir2 "target_fs.as"
+	[System.IO.File]::WriteAllText($deltaTarget2, "GUARD_FS_PROVIDER_1", [System.Text.UTF8Encoding]::new($false))
+	$rDelta2 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "FileSystem::$deltaTarget2"
+		DestinationPath = (Join-Path $deltaDir2 "out.as")
+		LogPath         = $deltaTarget2
+	}
+	$delta2Intact = ([System.IO.File]::ReadAllText($deltaTarget2) -eq "GUARD_FS_PROVIDER_1")
+	Add-Result "Delta-LogCollision" "Provider-qualified FileSystem::<target> vs LogPath <target> fails without overwriting target" (
+		($rDelta2.ExitCode -ne 0) -and $delta2Intact
+	) ("exit=$($rDelta2.ExitCode), intact=$delta2Intact, out=$($rDelta2.Combined)")
+
+	$deltaDir3 = New-D1Dest
+	$deltaTarget3 = Join-Path $deltaDir3 "target_fs_trail.as"
+	[System.IO.File]::WriteAllText($deltaTarget3, "GUARD_FS_PROVIDER_2", [System.Text.UTF8Encoding]::new($false))
+	$rDelta3 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "FileSystem::$deltaTarget3\"
+		DestinationPath = (Join-Path $deltaDir3 "out.as")
+		LogPath         = $deltaTarget3
+	}
+	$delta3Intact = ([System.IO.File]::ReadAllText($deltaTarget3) -eq "GUARD_FS_PROVIDER_2")
+	Add-Result "Delta-LogCollision" "Provider-qualified FileSystem::<target>\ vs LogPath <target> fails without overwriting target" (
+		($rDelta3.ExitCode -ne 0) -and $delta3Intact
+	) ("exit=$($rDelta3.ExitCode), intact=$delta3Intact, out=$($rDelta3.Combined)")
+
+	# ========================================================================
+	# 7. S5: Windows 8.3 Short-Filename (SFN) Collision Protection
+	# ========================================================================
+	$sfnDir = New-D1Dest
+	$sfnLongFile = Join-Path $sfnDir "SubtitleTranslate - OpenRouter Long Name.as"
+	[System.IO.File]::WriteAllText($sfnLongFile, "S5_SFN_GUARD_CONTENT", [System.Text.UTF8Encoding]::new($false))
+
+	$prevEap = $ErrorActionPreference
+	$ErrorActionPreference = "Continue"
+	$sfnShortFile = @(cmd /c "for %I in (`"$sfnLongFile`") do @echo %~sI" 2>$null | Select-Object -First 1) -join ""
+	$ErrorActionPreference = $prevEap
+	$sfnShortFile = $sfnShortFile.Trim()
+
+	if (-not [string]::IsNullOrWhiteSpace($sfnShortFile) -and -not [System.StringComparer]::OrdinalIgnoreCase.Equals($sfnShortFile, $sfnLongFile)) {
+		# 7.1 LogPath (8.3 short) colliding with SourcePath (long)
+		$rSfn1 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+			SourcePath      = $sfnLongFile
+			DestinationPath = (Join-Path $sfnDir "out1.as")
+			LogPath         = $sfnShortFile
+		}
+		$sfn1Intact = ([System.IO.File]::ReadAllText($sfnLongFile) -eq "S5_SFN_GUARD_CONTENT")
+		Add-Result "S5-SFN" "Reject LogPath (8.3 short) colliding with SourcePath (long) without modifying file" (
+			($rSfn1.ExitCode -ne 0) -and $sfn1Intact
+		) ("exit=$($rSfn1.ExitCode), intact=$sfn1Intact, short=$sfnShortFile, out=$($rSfn1.Combined)")
+
+		# 7.2 LogPath (8.3 short) colliding with DestinationPath (long)
+		$rSfn2 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+			SourcePath      = $sampleSrc
+			DestinationPath = $sfnLongFile
+			LogPath         = $sfnShortFile
+		}
+		$sfn2Intact = ([System.IO.File]::ReadAllText($sfnLongFile) -eq "S5_SFN_GUARD_CONTENT")
+		Add-Result "S5-SFN" "Reject LogPath (8.3 short) colliding with DestinationPath (long) without modifying file" (
+			($rSfn2.ExitCode -ne 0) -and $sfn2Intact
+		) ("exit=$($rSfn2.ExitCode), intact=$sfn2Intact, short=$sfnShortFile, out=$($rSfn2.Combined)")
+
+		# 7.3 DestinationPath (8.3 short) colliding with SourcePath (long)
+		$rSfn3 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+			SourcePath      = $sfnLongFile
+			DestinationPath = $sfnShortFile
+			LogPath         = (Join-Path $sfnDir "install3.log")
+		}
+		$sfn3Intact = ([System.IO.File]::ReadAllText($sfnLongFile) -eq "S5_SFN_GUARD_CONTENT")
+		Add-Result "S5-SFN" "Reject DestinationPath (8.3 short) colliding with SourcePath (long) without modifying file" (
+			($rSfn3.ExitCode -ne 0) -and $sfn3Intact
+		) ("exit=$($rSfn3.ExitCode), intact=$sfn3Intact, short=$sfnShortFile, out=$($rSfn3.Combined)")
+
+		# 7.4 Best-effort collision path: SourcePath \\?\<shortPath> vs LogPath <longPath>
+		$rSfn4 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+			SourcePath      = "\\?\$sfnShortFile"
+			DestinationPath = (Join-Path $sfnDir "out4.as")
+			LogPath         = $sfnLongFile
+		}
+		$sfn4Intact = ([System.IO.File]::ReadAllText($sfnLongFile) -eq "S5_SFN_GUARD_CONTENT")
+		Add-Result "S5-SFN" "Reject early-fail SourcePath=\\?\<short> colliding with LogPath (long) without modifying file" (
+			($rSfn4.ExitCode -ne 0) -and $sfn4Intact
+		) ("exit=$($rSfn4.ExitCode), intact=$sfn4Intact, short=$sfnShortFile, out=$($rSfn4.Combined)")
+	}
+	else {
+		Write-Host "NOTE [S5-SFN]: 8.3 short filenames are disabled on this volume; skipping SFN collision assertions."
+	}
+
+	# Verify repo remained untouched
+	$repoClean = ((Test-Path -LiteralPath (Join-Path $RepoDir "dist")) -eq $RepoDistExisted) -and ((Test-Path -LiteralPath (Join-Path $RepoDir "install_openrouter_translator.log")) -eq $RepoLogExisted)
+	Add-Result "Hygiene" "Repository dist/ and install_openrouter_translator.log untouched" $repoClean "repo state changed during verification"
+}
+finally {
+	Remove-TempTreeSafe -RootPath $TempRoot
+}
+
+$passed = @($Results | Where-Object { $_.Passed }).Count
+$failed = @($Results | Where-Object { -not $_.Passed }).Count
+
+if ($failed -gt 0) {
+	Write-Output "=== FAILURES ==="
+	foreach ($item in $Results) {
+		if (-not $item.Passed) {
+			Write-Output ("FAIL [{0}] {1}: {2}" -f $item.Group, $item.Name, $item.Detail)
+		}
+	}
+	Write-Output ""
+}
+
+Write-Output ("PASSED: {0}, FAILED: {1}" -f $passed, $failed)
+if ($failed -gt 0) { exit 1 } else { exit 0 }
