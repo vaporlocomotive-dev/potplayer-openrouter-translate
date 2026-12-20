@@ -4,7 +4,7 @@ PotPlayer subtitle translation extension for the [OpenRouter](https://openrouter
 
 Korean documentation: [README.ko.md](README.ko.md)
 
-This project is based on [potplayer-lmstudio-translate](https://github.com/hvboq/potplayer-lmstudio-translate) and keeps its subtitle markup protection, quality retry, and in-memory cache behavior.
+This project is based on [potplayer-lmstudio-translate](https://github.com/vaporlocomotive-dev/potplayer-lmstudio-translate) and keeps its subtitle markup protection, quality retry, and in-memory cache behavior.
 
 ## Features
 
