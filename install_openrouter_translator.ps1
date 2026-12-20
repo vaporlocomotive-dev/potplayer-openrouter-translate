@@ -266,8 +266,9 @@ function Get-BestEffortCollisionPath {
 
 	$candidate = $Path.Trim()
 	$slashNormalized = $candidate.Replace('/', '\')
-	if ($slashNormalized.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
-		$candidate = '\\' + $slashNormalized.Substring(8)
+	if ($slashNormalized.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase) -or
+		$slashNormalized.StartsWith('\\.\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+		return ""
 	}
 	elseif ($slashNormalized.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase) -or
 		$slashNormalized.StartsWith('\\.\', [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -300,18 +301,66 @@ function Get-BestEffortCollisionPath {
 				return ""
 			}
 			if (-not [string]::IsNullOrWhiteSpace($resolved)) {
-				$full = [System.IO.Path]::GetFullPath($resolved)
+				$normalizedResolved = $resolved.Replace('/', '\')
+				while ($true) {
+					if ($normalizedResolved.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase) -or
+						$normalizedResolved.StartsWith('\\.\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+						return ""
+					}
+					if ($normalizedResolved.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase) -or
+						$normalizedResolved.StartsWith('\\.\', [System.StringComparison]::OrdinalIgnoreCase)) {
+						$normalizedResolved = $normalizedResolved.Substring(4)
+						continue
+					}
+					break
+				}
+				if ([string]::IsNullOrWhiteSpace($normalizedResolved) -or $normalizedResolved.StartsWith("\\")) {
+					return ""
+				}
+				if (-not [System.IO.Path]::IsPathRooted($normalizedResolved)) {
+					$cwd = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+					if (-not [string]::IsNullOrWhiteSpace($cwd)) {
+						$normalizedResolved = [System.IO.Path]::Combine($cwd, $normalizedResolved)
+					}
+				}
+				$full = [System.IO.Path]::GetFullPath($normalizedResolved)
 				return Get-ComparablePath -Path (Remove-TrailingDirectorySeparators -Path $full)
 			}
 		}
 
-		if (-not [System.IO.Path]::IsPathRooted($candidate)) {
+		$fallback = $candidate
+		if ($fallback -match '^(?:Microsoft\.PowerShell\.Core\\)?FileSystem::(.*)$') {
+			$fallback = $Matches[1]
+		}
+		elseif ($fallback -match '^[A-Za-z0-9_.\\]+::') {
+			return ""
+		}
+
+		$fallback = $fallback.Replace('/', '\')
+		while ($true) {
+			if ($fallback.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase) -or
+				$fallback.StartsWith('\\.\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+				return ""
+			}
+			if ($fallback.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase) -or
+				$fallback.StartsWith('\\.\', [System.StringComparison]::OrdinalIgnoreCase)) {
+				$fallback = $fallback.Substring(4)
+				continue
+			}
+			break
+		}
+		$fallback = Remove-TrailingDirectorySeparators -Path $fallback
+		if ([string]::IsNullOrWhiteSpace($fallback) -or $fallback.StartsWith("\\")) {
+			return ""
+		}
+
+		if (-not [System.IO.Path]::IsPathRooted($fallback)) {
 			$cwd = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
 			if (-not [string]::IsNullOrWhiteSpace($cwd)) {
-				$candidate = [System.IO.Path]::Combine($cwd, $candidate)
+				$fallback = [System.IO.Path]::Combine($cwd, $fallback)
 			}
 		}
-		$full = [System.IO.Path]::GetFullPath($candidate)
+		$full = [System.IO.Path]::GetFullPath($fallback)
 		return Get-ComparablePath -Path (Remove-TrailingDirectorySeparators -Path $full)
 	}
 	catch {

@@ -12,6 +12,7 @@ Part B: Source-faithful AngelScript-subset interpreter executing the real
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -1279,6 +1280,10 @@ class ASJsonValue:
     def asString(self) -> ASString:
         if isinstance(self.data, str):
             return ASString(self.data.encode("utf-8"))
+        if isinstance(self.data, bool):
+            return ASString(b"true" if self.data else b"false")
+        if isinstance(self.data, (int, float)):
+            return ASString(str(self.data).encode("ascii"))
         return ASString(b"")
 
     def size(self) -> int:
@@ -1655,7 +1660,7 @@ class ASInterpreter:
                 setter(nv)
                 return nv
             if expr.op == "%=":
-                nv = lhs % rhs
+                nv = int(math.fmod(lhs, rhs)) if isinstance(lhs, int) and isinstance(rhs, int) else math.fmod(lhs, rhs)
                 setter(nv)
                 return nv
             raise RuntimeError(f"Unknown assign op {expr.op}")
@@ -1698,7 +1703,9 @@ class ASInterpreter:
                     return int(l / r)
                 return l / r
             if expr.op == "%":
-                return l % r
+                if isinstance(l, int) and isinstance(r, int):
+                    return int(math.fmod(l, r))
+                return math.fmod(l, r)
             if expr.op == "==":
                 return l == r
             if expr.op == "!=":
@@ -3208,6 +3215,216 @@ def run_part_b(suite: Suite, program: Program) -> None:
     )
     out_s4_2 = vm.call_func("RedactSecrets", out_s4)
     suite.eq("S4-Idempotency", "Idempotent: JSON-escaped URL userinfo", out_s4_2, out_s4)
+
+    # ------------------------------------------------------------------
+    # Round 5 Defect #1: URL-Escape False-Positive & True-Positive Regressions
+    # ------------------------------------------------------------------
+    r5_tr_fp_cases = [
+        ("R5-D1-FP: <i>20%</i> discount -> <i>%20</i> indirim", "<i>20%</i> discount", "__POT_TAG_A__%20__POT_TAG_B__ indirim", "<i>%20</i> indirim"),
+        ("R5-D1-FP: <i>20%</i> -> <i>%20</i>", "<i>20%</i>", "__POT_TAG_A__%20__POT_TAG_B__", "<i>%20</i>"),
+        ("R5-D1-FP: It grew (20%). -> Büyüdü (%20).", "It grew (20%).", "Büyüdü (%20).", "Büyüdü (%20)."),
+        ('R5-D1-FP: "20%" he said. -> "%20" dedi.', '"20%" he said.', '"%20" dedi.', '"%20" dedi.'),
+        ("R5-D1-FP: 10%-20% of this -> Bunun %10-%20'si", "10%-20% of this", "Bunun %10-%20'si", "Bunun %10-%20'si"),
+        ("R5-D1-FP: 20% or 21%? -> %20 mi, %21 mi?", "20% or 21%?", "%20 mi, %21 mi?", "%20 mi, %21 mi?"),
+        ("R5-D1-FP: 20% to 27% -> %20 ila %27", "20% to 27%", "%20 ila %27", "%20 ila %27"),
+        ("R5-D1-FP: 200% to 210% -> %200 ila %210", "200% to 210%", "%200 ila %210", "%200 ila %210"),
+        ("R5-D1-FP: 21%-27% -> %21-%27", "21%-27%", "%21-%27", "%21-%27"),
+        # Round 5 Pre-Push Review Defect #2: repeated %20 separated by ASCII operator/markup
+        ("R5-Rev-D2-FP: 20%-20% -> %20-%20", "20%-20%", "%20-%20", "%20-%20"),
+        ("R5-Rev-D2-FP: 20%/20% -> %20/%20", "20%/20%", "%20/%20", "%20/%20"),
+        ("R5-Rev-D2-FP: 20%+20% -> %20+%20", "20%+20%", "%20+%20", "%20+%20"),
+        (
+            "R5-Rev-D2-FP: <i>20%</i>-<i>20%</i> -> <i>%20</i>-<i>%20</i>",
+            "<i>20%</i>-<i>20%</i>",
+            "__POT_TAG_A__%20__POT_TAG_B__-__POT_TAG_C__%20__POT_TAG_D__",
+            "<i>%20</i>-<i>%20</i>",
+        ),
+        # Round 5 Pre-Push Review Defect #3: Turkish %20 adjacent to typographic Unicode punctuation
+        ("R5-Rev-D3-FP: 10%-20% of this -> Bunun %10–%20'si", "10%-20% of this", "Bunun %10–%20'si", "Bunun %10–%20'si"),
+        ('R5-Rev-D3-FP: "20%" he said. -> “%20” dedi.', '"20%" he said.', "“%20” dedi.", "“%20” dedi."),
+        ('R5-Rev-D3-FP: "20%" he said. -> «%20» dedi.', '"20%" he said.', "«%20» dedi.", "«%20» dedi."),
+        ("R5-Rev-D3-FP: 20%–21% -> %20–%21", "20%–21%", "%20–%21", "%20–%21"),
+    ]
+    for label, orig, model_out, expected in r5_tr_fp_cases:
+        vm.reset()
+        suite.eq(
+            "R5-D1-UrlEscape-FP",
+            f"IsLikelyUrlEncodedOutput == False (model_out): {label}",
+            vm.call_func("IsLikelyUrlEncodedOutput", model_out, orig),
+            False,
+        )
+        if expected != model_out:
+            suite.eq(
+                "R5-D1-UrlEscape-FP",
+                f"IsLikelyUrlEncodedOutput == False (restored): {label}",
+                vm.call_func("IsLikelyUrlEncodedOutput", expected, orig),
+                False,
+            )
+        out_r5, _, _ = run_translate(
+            vm,
+            orig,
+            "English",
+            "Turkish",
+            [(200, make_chat_json(model_out)), (200, make_chat_json("RETRY_WAS_CALLED"))],
+            enable_retry=True,
+            max_retries=1,
+        )
+        suite.check(
+            "R5-D1-UrlEscape-FP",
+            f"Translate preserves exact text without retry/drop: {label}",
+            out_r5 == expected and len(vm.http_calls) == 1,
+            f"expected={expected!r}, actual={out_r5!r}, http_calls={len(vm.http_calls)}",
+        )
+
+    r5_tp_cases = [
+        ("R5-D1-TP: don%27t%20stop", "멈추지 마", "Korean", "English", "don%27t%20stop", "don't stop"),
+        ("R5-D1-TP: Hello%2C%20world%21", "안녕, 세상!", "Korean", "English", "Hello%2C%20world%21", "Hello, world!"),
+        ("R5-D1-TP: __POT_TAG_A__Hello%20world__POT_TAG_B__", "<i>안녕 세상</i>", "Korean", "English", "__POT_TAG_A__Hello%20world__POT_TAG_B__", "<i>Hello world</i>"),
+        ("R5-D1-TP: <br%20/>", "Line1\nLine2", "Korean", "English", "Line1<br%20/>Line2", "Line1\nLine2"),
+        ("R5-D1-TP: foo%20%2520bar -> foo %20bar", "foo %20bar", "Korean", "English", "foo%20%2520bar", "foo %20bar"),
+        ("R5-D1-TP: 안녕%20하세요", "Hello", "English", "Korean", "안녕%20하세요", "안녕 하세요"),
+        # Round 5 Pre-Push Review Defect #4: %20 preceded by sentence/closing punctuation or placeholder token
+        ("R5-Rev-D4-TP: Wait.%20Stop.", "잠깐. 멈춰.", "Korean", "English", "Wait.%20Stop.", "Wait. Stop."),
+        ("R5-Rev-D4-TP: Hello!%20World", "안녕! 세상", "Korean", "English", "Hello!%20World", "Hello! World"),
+        ("R5-Rev-D4-TP: (Yes)%20No", "(네) 아니오", "Korean", "English", "(Yes)%20No", "(Yes) No"),
+        ("R5-Rev-D4-TP: Hello,%20world", "안녕, 세상", "Korean", "English", "Hello,%20world", "Hello, world"),
+        (
+            "R5-Rev-D4-TP: __POT_TAG_A__Hello__POT_TAG_B__%20world",
+            "<i>안녕</i> 세상",
+            "Korean",
+            "English",
+            "__POT_TAG_A__Hello__POT_TAG_B__%20world",
+            "<i>Hello</i> world",
+        ),
+    ]
+    for label, orig, src_lang, dst_lang, model_out, expected in r5_tp_cases:
+        vm.reset()
+        suite.eq(
+            "R5-D1-UrlEscape-TP",
+            f"IsLikelyUrlEncodedOutput == True: {label}",
+            vm.call_func("IsLikelyUrlEncodedOutput", model_out, orig),
+            True,
+        )
+        out_tp, _, _ = run_translate(
+            vm,
+            orig,
+            src_lang,
+            dst_lang,
+            [(200, make_chat_json(model_out))],
+            enable_retry=False,
+        )
+        suite.eq("R5-D1-UrlEscape-TP", f"Translate decodes: {label}", out_tp, expected)
+
+    vm.reset()
+    suite.eq(
+        "R5-D1-UrlEscape-TP",
+        "IsLikelyUrlEncodedOutput == True: bare <br%20/>",
+        vm.call_func("IsLikelyUrlEncodedOutput", "<br%20/>", "Line1\nLine2"),
+        True,
+    )
+
+    # ------------------------------------------------------------------
+    # Round 5 Part B: ServerLogin + Cache Hit + ServerLogout Wipe
+    # ------------------------------------------------------------------
+    vm.reset()
+    vm.set_global("EnableSubtitleCache", True)
+    vm.set_global("EnableQualityRetry", False)
+    vm.set_global("DebugMode", False)
+    login_ok = vm.call_func("ServerLogin", "openai/gpt-4o-mini", "sk-or-v1-cachetest999")
+    suite.check(
+        "R5-LoginCacheLogout",
+        "ServerLogin succeeds and stores runtime_model and api_key",
+        login_ok == "200 ok"
+        and vm.get_global("runtime_model") == "openai/gpt-4o-mini"
+        and vm.get_global("api_key") == "sk-or-v1-cachetest999",
+        f"login={login_ok!r}, model={vm.get_global('runtime_model')!r}, key={vm.get_global('api_key')!r}",
+    )
+    vm.set_http_responses([(200, make_chat_json("안녕하세요")), (200, make_chat_json("SHOULD_NOT_CALL"))])
+    src_c1 = VarBox(ASString(b"English"))
+    dst_c1 = VarBox(ASString(b"Korean"))
+    res_c1 = vm.call_func("Translate", "Hello cache", src_c1, dst_c1)
+    src_c2 = VarBox(ASString(b"English"))
+    dst_c2 = VarBox(ASString(b"Korean"))
+    res_c2 = vm.call_func("Translate", "Hello cache", src_c2, dst_c2)
+    suite.check(
+        "R5-LoginCacheLogout",
+        "Two identical Translate calls make 1 HTTP call (cache hit on 2nd)",
+        res_c1 == "안녕하세요"
+        and res_c2 == "안녕하세요"
+        and src_c2.val.to_str() == "UTF8"
+        and dst_c2.val.to_str() == "UTF8"
+        and len(vm.http_calls) == 1
+        and len(vm.get_global("CacheKeys")) == 1
+        and len(vm.get_global("CacheValues")) == 1,
+        f"res1={res_c1!r}, res2={res_c2!r}, http_calls={len(vm.http_calls)}, cache_len={len(vm.get_global('CacheKeys'))}",
+    )
+    vm.call_func("ServerLogout")
+    suite.check(
+        "R5-LoginCacheLogout",
+        "ServerLogout clears api_key, runtime_model, and cache",
+        vm.get_global("api_key") == ""
+        and vm.get_global("runtime_model") == ""
+        and vm.get_global("CacheKeys") == []
+        and vm.get_global("CacheValues") == [],
+        f"key={vm.get_global('api_key')!r}, model={vm.get_global('runtime_model')!r}, cache={vm.get_global('CacheKeys')!r}",
+    )
+    src_c3 = VarBox(ASString(b"English"))
+    dst_c3 = VarBox(ASString(b"Korean"))
+    res_c3 = vm.call_func("Translate", "Hello cache", src_c3, dst_c3)
+    suite.check(
+        "R5-LoginCacheLogout",
+        "Translate after ServerLogout returns '' with 0 new HTTP calls",
+        res_c3 == "" and len(vm.http_calls) == 1,
+        f"res3={res_c3!r}, http_calls={len(vm.http_calls)}",
+    )
+
+    # ------------------------------------------------------------------
+    # Round 5 Part B: BuildPostBody Privacy Constraints
+    # ------------------------------------------------------------------
+    vm.reset()
+    vm.set_global("DenyProviderDataCollection", True)
+    vm.set_global("RequireZeroDataRetention", True)
+    priv_body = vm.call_func("BuildPostBody", "sys", "hello")
+    priv_parsed = json.loads(priv_body)
+    suite.eq(
+        "R5-Privacy",
+        "BuildPostBody emits provider.data_collection='deny' and provider.zdr=true",
+        priv_parsed.get("provider"),
+        {"data_collection": "deny", "zdr": True},
+    )
+
+    # ------------------------------------------------------------------
+    # Round 5 Part B: ProtectMarkup > 128 Fragments Overflow Abort
+    # ------------------------------------------------------------------
+    overflow_input = "<i>x</i>" * 65  # 130 tags > 128 ProtectionTokens
+    _, _, ov_toks, ov_flag = call_protect(overflow_input)
+    suite.check(
+        "R5-MarkupOverflow",
+        "ProtectMarkup sets protectionOverflow=true on > 128 markup fragments",
+        ov_flag is True and len(ov_toks) == 128,
+        f"ov_flag={ov_flag!r}, toks={len(ov_toks)}",
+    )
+    out_ov_silent, _, _ = run_translate(
+        vm, overflow_input, "English", "Korean", [(200, make_chat_json("SHOULD_NOT_CALL"))], debug_mode=False
+    )
+    suite.check(
+        "R5-MarkupOverflow",
+        "Translate aborts with '' and 0 HTTP calls on markup overflow (DebugMode=false)",
+        out_ov_silent == "" and len(vm.http_calls) == 0,
+        f"out={out_ov_silent!r}, http_calls={len(vm.http_calls)}",
+    )
+    out_ov_dbg, src_ov_dbg, dst_ov_dbg = run_translate(
+        vm, overflow_input, "English", "Korean", [(200, make_chat_json("SHOULD_NOT_CALL"))], debug_mode=True
+    )
+    suite.check(
+        "R5-MarkupOverflow",
+        "Translate returns debug error with UTF8 langs and 0 HTTP calls on markup overflow (DebugMode=true)",
+        ("too many markup fragments" in out_ov_dbg)
+        and src_ov_dbg == "UTF8"
+        and dst_ov_dbg == "UTF8"
+        and len(vm.http_calls) == 0,
+        f"out={out_ov_dbg!r}, src={src_ov_dbg!r}, dst={dst_ov_dbg!r}, http_calls={len(vm.http_calls)}",
+    )
 
     # Ensure every opened HTTP handle was closed
     unclosed = [r.url for r in vm.http_calls if not r.closed]
