@@ -241,10 +241,17 @@ try {
 	$createArchive = $null
 
 	$archive = [System.IO.Compression.ZipFile]::OpenRead($temporaryZipPath)
-	$actualEntries = @($archive.Entries | ForEach-Object { $_.FullName } | Sort-Object)
-	$expectedEntries = @($files | ForEach-Object { [System.IO.Path]::GetFileName($_) } | Sort-Object)
-	if (($actualEntries -join "`n") -cne ($expectedEntries -join "`n")) {
-		throw "Release archive verification failed: unexpected file list."
+	[string[]]$actualEntries = @($archive.Entries | ForEach-Object { $_.FullName })
+	[string[]]$expectedEntries = @($files | ForEach-Object { [System.IO.Path]::GetFileName($_) })
+	[System.Array]::Sort($actualEntries, [System.StringComparer]::Ordinal)
+	[System.Array]::Sort($expectedEntries, [System.StringComparer]::Ordinal)
+	if ($actualEntries.Length -ne $expectedEntries.Length) {
+		throw "Release archive verification failed: unexpected file count."
+	}
+	for ($i = 0; $i -lt $expectedEntries.Length; $i++) {
+		if ($actualEntries[$i] -cne $expectedEntries[$i]) {
+			throw "Release archive verification failed: unexpected file list."
+		}
 	}
 	$archive.Dispose()
 	$archive = $null

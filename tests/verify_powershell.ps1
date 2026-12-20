@@ -633,14 +633,15 @@ try {
 	$bracketDir = Join-Path $TempRoot "release [v1] out"
 	$rSmoke1 = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = $bracketDir }
 	$smokeZip = Join-Path $bracketDir "potplayer-openrouter-translate.zip"
-	$expectedEntries = @(
+	[string[]]$expectedEntries = @(
 		"LICENSE",
 		"README.ko.md",
 		"README.md",
 		"SubtitleTranslate - OpenRouter.as",
 		"build_release.ps1",
 		"install_openrouter_translator.ps1"
-	) | Sort-Object
+	)
+	[System.Array]::Sort($expectedEntries, [System.StringComparer]::Ordinal)
 
 	$smoke1Ok = $false
 	$smoke1Detail = "exit=$($rSmoke1.ExitCode), out=$($rSmoke1.Combined)"
@@ -649,13 +650,23 @@ try {
 		Add-Type -AssemblyName System.IO.Compression.FileSystem
 		$arch = [System.IO.Compression.ZipFile]::OpenRead($smokeZip)
 		try {
-			$actualEntries = @($arch.Entries | ForEach-Object { $_.FullName } | Sort-Object)
+			[string[]]$actualEntries = @($arch.Entries | ForEach-Object { $_.FullName })
 		}
 		finally {
 			$arch.Dispose()
 		}
+		[System.Array]::Sort($actualEntries, [System.StringComparer]::Ordinal)
+		$entriesMatch = ($actualEntries.Length -eq $expectedEntries.Length)
+		if ($entriesMatch) {
+			for ($i = 0; $i -lt $expectedEntries.Length; $i++) {
+				if ($actualEntries[$i] -cne $expectedEntries[$i]) {
+					$entriesMatch = $false
+					break
+				}
+			}
+		}
 		$leftovers = @(Get-ChildItem -LiteralPath $bracketDir -Force | Where-Object { $_.Name -ne "potplayer-openrouter-translate.zip" })
-		if ((($actualEntries -join "`n") -ceq ($expectedEntries -join "`n")) -and ($leftovers.Count -eq 0)) {
+		if ($entriesMatch -and ($leftovers.Count -eq 0)) {
 			$smoke1Ok = $true
 		}
 		else {
@@ -857,6 +868,113 @@ try {
 	else {
 		Write-Host "NOTE [S5-SFN]: 8.3 short filenames are disabled on this volume; skipping SFN collision assertions."
 	}
+
+	# ========================================================================
+	# 8. Round 5 Defect #2: Provider-Qualified Extended-Path Log Collision
+	# ========================================================================
+	$r5Dir1 = New-D1Dest
+	$r5Target1 = Join-Path $r5Dir1 "r5_target1.as"
+	[System.IO.File]::WriteAllText($r5Target1, "R5_GUARD_PROVIDER_EXT_1", [System.Text.UTF8Encoding]::new($false))
+	$rR5_1 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "FileSystem::\\?\$r5Target1"
+		DestinationPath = (Join-Path $r5Dir1 "out.as")
+		LogPath         = $r5Target1
+	}
+	$r5Intact1 = ([System.IO.File]::ReadAllText($r5Target1) -eq "R5_GUARD_PROVIDER_EXT_1")
+	Add-Result "R5-Defect2" "SourcePath FileSystem::\\?\<target> vs LogPath <target> exits non-zero without overwriting target" (
+		($rR5_1.ExitCode -ne 0) -and $r5Intact1
+	) ("exit=$($rR5_1.ExitCode), intact=$r5Intact1, out=$($rR5_1.Combined)")
+
+	$r5Dir2 = New-D1Dest
+	$r5Target2 = Join-Path $r5Dir2 "r5_target2.as"
+	[System.IO.File]::WriteAllText($r5Target2, "R5_GUARD_PROVIDER_EXT_2", [System.Text.UTF8Encoding]::new($false))
+	$rR5_2 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "Microsoft.PowerShell.Core\FileSystem::\\?\$r5Target2"
+		DestinationPath = (Join-Path $r5Dir2 "out.as")
+		LogPath         = $r5Target2
+	}
+	$r5Intact2 = ([System.IO.File]::ReadAllText($r5Target2) -eq "R5_GUARD_PROVIDER_EXT_2")
+	Add-Result "R5-Defect2" "SourcePath Microsoft.PowerShell.Core\FileSystem::\\?\<target> vs LogPath <target> exits non-zero without overwriting target" (
+		($rR5_2.ExitCode -ne 0) -and $r5Intact2
+	) ("exit=$($rR5_2.ExitCode), intact=$r5Intact2, out=$($rR5_2.Combined)")
+
+	$r5Dir3 = New-D1Dest
+	$r5Target3 = Join-Path $r5Dir3 "r5_target3.as"
+	[System.IO.File]::WriteAllText($r5Target3, "R5_GUARD_PROVIDER_EXT_3", [System.Text.UTF8Encoding]::new($false))
+	$rR5_3 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "FileSystem:://?/$r5Target3"
+		DestinationPath = (Join-Path $r5Dir3 "out.as")
+		LogPath         = $r5Target3
+	}
+	$r5Intact3 = ([System.IO.File]::ReadAllText($r5Target3) -eq "R5_GUARD_PROVIDER_EXT_3")
+	Add-Result "R5-Defect2" "SourcePath FileSystem:://?/<target> vs LogPath <target> exits non-zero without overwriting target" (
+		($rR5_3.ExitCode -ne 0) -and $r5Intact3
+	) ("exit=$($rR5_3.ExitCode), intact=$r5Intact3, out=$($rR5_3.Combined)")
+
+	$r5Dir4 = New-D1Dest
+	$r5Target4 = Join-Path $r5Dir4 "r5_target4.as"
+	[System.IO.File]::WriteAllText($r5Target4, "R5_GUARD_PROVIDER_EXT_4", [System.Text.UTF8Encoding]::new($false))
+	$rR5_4 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = "FileSystem::\\?\$r5Target4"
+		LogPath         = $r5Target4
+	}
+	$r5Intact4 = ([System.IO.File]::ReadAllText($r5Target4) -eq "R5_GUARD_PROVIDER_EXT_4")
+	Add-Result "R5-Defect2" "DestinationPath FileSystem::\\?\<target> vs LogPath <target> exits non-zero without overwriting target" (
+		($rR5_4.ExitCode -ne 0) -and $r5Intact4
+	) ("exit=$($rR5_4.ExitCode), intact=$r5Intact4, out=$($rR5_4.Combined)")
+
+	# 8.5 Round 5 Pre-Push Review Defect #1: relative FileSystem:: under Set-Location != CurrentDirectory
+	$r5RelDir1 = New-D1Dest
+	$r5RelTarget1 = Join-Path $r5RelDir1 "target.as"
+	[System.IO.File]::WriteAllText($r5RelTarget1, "R5_GUARD_REL_FS_1", [System.Text.UTF8Encoding]::new($false))
+	$rR5Rel1 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "FileSystem::target.as"
+		DestinationPath = "out.as"
+		LogPath         = "target.as"
+	} -SetLocation $r5RelDir1
+	$r5RelIntact1 = ([System.IO.File]::ReadAllText($r5RelTarget1) -eq "R5_GUARD_REL_FS_1")
+	Add-Result "R5-Review-D1" "Relative FileSystem::target.as vs LogPath target.as under Set-Location mismatch fails without overwriting target" (
+		($rR5Rel1.ExitCode -ne 0) -and $r5RelIntact1
+	) ("exit=$($rR5Rel1.ExitCode), intact=$r5RelIntact1, out=$($rR5Rel1.Combined)")
+
+	$r5RelDir2 = New-D1Dest
+	$r5RelTarget2 = Join-Path $r5RelDir2 "target.as"
+	[System.IO.File]::WriteAllText($r5RelTarget2, "R5_GUARD_REL_FS_2", [System.Text.UTF8Encoding]::new($false))
+	$rR5Rel2 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "Microsoft.PowerShell.Core\FileSystem::target.as"
+		DestinationPath = "out.as"
+		LogPath         = "target.as"
+	} -SetLocation $r5RelDir2
+	$r5RelIntact2 = ([System.IO.File]::ReadAllText($r5RelTarget2) -eq "R5_GUARD_REL_FS_2")
+	Add-Result "R5-Review-D1" "Relative Microsoft.PowerShell.Core\FileSystem::target.as vs LogPath target.as under Set-Location mismatch fails without overwriting target" (
+		($rR5Rel2.ExitCode -ne 0) -and $r5RelIntact2
+	) ("exit=$($rR5Rel2.ExitCode), intact=$r5RelIntact2, out=$($rR5Rel2.Combined)")
+
+	# 8.6 Round 5 Pre-Push Review Defect #5: \\.\UNC\ rejected as UNC (never stripped to relative UNC\...)
+	$r5UncDir1 = New-D1Dest
+	$r5UncLog1 = Join-Path $r5UncDir1 "UNC\server\share\target.as"
+	$rR5Unc1 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "FileSystem::\\.\UNC\server\share\target.as"
+		DestinationPath = (Join-Path $r5UncDir1 "out.as")
+		LogPath         = $r5UncLog1
+	} -SetLocation $r5UncDir1
+	$r5UncLog1Ok = ($rR5Unc1.ExitCode -ne 0) -and (Test-Path -LiteralPath $r5UncLog1 -PathType Leaf) -and ((Get-Content -LiteralPath $r5UncLog1 -First 1) -eq "ERROR")
+	Add-Result "R5-Review-D5" "SourcePath FileSystem::\\.\UNC\server\share\target.as fails cleanly and writes ERROR to UNC\server\share\target.as without false collision" $r5UncLog1Ok (
+		"exit=$($rR5Unc1.ExitCode), logExists=$(Test-Path -LiteralPath $r5UncLog1), out=$($rR5Unc1.Combined)"
+	)
+
+	$r5UncDir2 = New-D1Dest
+	$r5UncLog2 = Join-Path $r5UncDir2 "UNC\server\share\target.as"
+	$rR5Unc2 = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = "\\.\UNC\server\share\target.as"
+		DestinationPath = (Join-Path $r5UncDir2 "out.as")
+		LogPath         = $r5UncLog2
+	} -SetLocation $r5UncDir2
+	$r5UncLog2Ok = ($rR5Unc2.ExitCode -ne 0) -and (Test-Path -LiteralPath $r5UncLog2 -PathType Leaf) -and ((Get-Content -LiteralPath $r5UncLog2 -First 1) -eq "ERROR")
+	Add-Result "R5-Review-D5" "SourcePath \\.\UNC\server\share\target.as fails cleanly and writes ERROR to UNC\server\share\target.as without false collision" $r5UncLog2Ok (
+		"exit=$($rR5Unc2.ExitCode), logExists=$(Test-Path -LiteralPath $r5UncLog2), out=$($rR5Unc2.Combined)"
+	)
 
 	# Verify repo remained untouched
 	$repoClean = ((Test-Path -LiteralPath (Join-Path $RepoDir "dist")) -eq $RepoDistExisted) -and ((Test-Path -LiteralPath (Join-Path $RepoDir "install_openrouter_translator.log")) -eq $RepoLogExisted)

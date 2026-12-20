@@ -2,3 +2,5 @@ install_openrouter_translator.log
 *.bak-codex-*
 *.tmp-codex-*
 dist/
+__pycache__/
+*.pyc

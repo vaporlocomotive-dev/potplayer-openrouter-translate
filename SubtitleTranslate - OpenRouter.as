@@ -2771,7 +2771,139 @@ int CountSubstr(string haystack, string needle)
 	return count;
 }
 
-int CountEmbeddedPercent20(string textLower)
+string MaskProtectionTokensWithSpaces(string text)
+{
+	string lowerText = ToAsciiLower(text);
+	if (lowerText.find("__pot_tag_") < 0) return text;
+
+	string ret = "";
+	int pos = 0;
+	int len = text.length();
+	int lowerLen = lowerText.length();
+	while (pos < len)
+	{
+		int found = lowerText.find("__pot_tag_", pos);
+		if (found < 0)
+		{
+			ret += text.substr(pos);
+			break;
+		}
+
+		int endIdx = found + 10;
+		while (endIdx < lowerLen && IsAsciiAlphaNum(lowerText.substr(endIdx, 1))) endIdx++;
+
+		if (endIdx > found + 10 && endIdx + 2 <= lowerLen && lowerText.substr(endIdx, 2) == "__")
+		{
+			ret += text.substr(pos, found - pos);
+			ret += " ";
+			pos = endIdx + 2;
+		}
+		else
+		{
+			ret += text.substr(pos, found + 10 - pos);
+			pos = found + 10;
+		}
+	}
+	return ret;
+}
+
+bool IsUrlEncodedLeftWordOrEscapeNeighbor(string textLower, int pos)
+{
+	if (pos < 0 || pos >= textLower.length()) return false;
+	string ch = textLower.substr(pos, 1);
+	if (IsAsciiAlphaNum(ch)) return true;
+	if (!IsAllAsciiPrintable(ch) && !IsControlChar(ch))
+	{
+		if (pos >= 2 && textLower.substr(pos - 2, 2) == "\xE2\x80") return false;
+		if (pos >= 1 && textLower.substr(pos - 1, 1) == "\xC2") return false;
+		return true;
+	}
+
+	if (pos >= 2 && textLower.substr(pos - 2, 1) == "%" && IsHexDigit(textLower.substr(pos - 1, 1)) && IsHexDigit(ch))
+	{
+		return true;
+	}
+
+	return false;
+}
+
+bool IsUrlEncodedRightWordChar(string textLower, int pos)
+{
+	if (pos < 0 || pos >= textLower.length()) return false;
+	string ch = textLower.substr(pos, 1);
+	string letters = "abcdefghijklmnopqrstuvwxyz";
+	if (letters.find(ch) >= 0) return true;
+	if (!IsAllAsciiPrintable(ch) && !IsControlChar(ch))
+	{
+		if (pos + 2 < textLower.length() && textLower.substr(pos, 2) == "\xE2\x80") return false;
+		if (pos + 1 < textLower.length() && ch == "\xC2") return false;
+		return true;
+	}
+	return false;
+}
+
+int SkipProtectionTokenBackward(string textLower, int pos)
+{
+	if (pos < 12) return pos;
+	if (textLower.substr(pos - 1, 2) != "__") return pos;
+	int cur = pos - 2;
+	int alnumCount = 0;
+	while (cur >= 0 && IsAsciiAlphaNum(textLower.substr(cur, 1)))
+	{
+		alnumCount++;
+		cur--;
+	}
+	if (alnumCount > 0 && cur >= 9 && textLower.substr(cur - 9, 10) == "__pot_tag_")
+	{
+		return cur - 10;
+	}
+	return pos;
+}
+
+int CountBridgedPercent20(string rawLower)
+{
+	int count = 0;
+	int pos = 0;
+	int len = rawLower.length();
+	string bridgePunct = ".,!?)]";
+	while (pos < len)
+	{
+		int idx = rawLower.find("%20", pos);
+		if (idx < 0) break;
+		if (idx > 0 && IsUrlEncodedRightWordChar(rawLower, idx + 3))
+		{
+			int leftPos = idx - 1;
+			int skipped = SkipProtectionTokenBackward(rawLower, leftPos);
+			while (skipped < leftPos)
+			{
+				leftPos = skipped;
+				skipped = SkipProtectionTokenBackward(rawLower, leftPos);
+			}
+			if (leftPos < idx - 1)
+			{
+				if (leftPos >= 0)
+				{
+					if (IsUrlEncodedLeftWordOrEscapeNeighbor(rawLower, leftPos))
+					{
+						count++;
+					}
+					else if (leftPos > 0 && bridgePunct.find(rawLower.substr(leftPos, 1)) >= 0 && IsUrlEncodedLeftWordOrEscapeNeighbor(rawLower, leftPos - 1))
+					{
+						count++;
+					}
+				}
+			}
+			else if (leftPos > 0 && bridgePunct.find(rawLower.substr(leftPos, 1)) >= 0 && IsUrlEncodedLeftWordOrEscapeNeighbor(rawLower, leftPos - 1))
+			{
+				count++;
+			}
+		}
+		pos = idx + 3;
+	}
+	return count;
+}
+
+int CountStandalonePercent20(string textLower)
 {
 	int count = 0;
 	int pos = 0;
@@ -2780,7 +2912,9 @@ int CountEmbeddedPercent20(string textLower)
 	{
 		int idx = textLower.find("%20", pos);
 		if (idx < 0) break;
-		if (idx > 0 && idx + 3 < len && !IsWhitespaceChar(textLower.substr(idx - 1, 1)) && !IsWhitespaceChar(textLower.substr(idx + 3, 1)))
+		bool leftAdj = idx > 0 && IsUrlEncodedLeftWordOrEscapeNeighbor(textLower, idx - 1);
+		bool followedByDigit = idx + 3 < len && DigitValue(textLower.substr(idx + 3, 1)) >= 0;
+		if (leftAdj || !followedByDigit)
 		{
 			count++;
 		}
@@ -2798,11 +2932,31 @@ int CountLeftAdjacentPercent20(string textLower)
 	{
 		int idx = textLower.find("%20", pos);
 		if (idx < 0) break;
-		if (idx > 0 && !IsWhitespaceChar(textLower.substr(idx - 1, 1)))
+		if (idx > 0 && IsUrlEncodedLeftWordOrEscapeNeighbor(textLower, idx - 1))
 		{
 			count++;
 		}
 		pos = idx + 3;
+	}
+	return count;
+}
+
+int CountLeftAdjacentEscape(string textLower, string needle)
+{
+	if (textLower.empty() || needle.empty()) return 0;
+	int count = 0;
+	int pos = 0;
+	int len = textLower.length();
+	int needleLen = needle.length();
+	while (pos < len)
+	{
+		int idx = textLower.find(needle, pos);
+		if (idx < 0) break;
+		if (idx > 0 && IsUrlEncodedLeftWordOrEscapeNeighbor(textLower, idx - 1))
+		{
+			count++;
+		}
+		pos = idx + needleLen;
 	}
 	return count;
 }
@@ -2830,9 +2984,13 @@ bool IsLikelyUrlEncodedOutput(string text, string originalText)
 {
 	if (text.empty() || text.find("%") < 0) return false;
 
-	string cleanText = StripHttpUrls(text);
+	string noHttpText = StripHttpUrls(text);
+	if (noHttpText.find("%") < 0) return false;
+	string noHttpOrig = StripHttpUrls(originalText);
+
+	string cleanText = MaskProtectionTokensWithSpaces(noHttpText);
 	if (cleanText.find("%") < 0) return false;
-	string cleanOrig = StripHttpUrls(originalText);
+	string cleanOrig = MaskProtectionTokensWithSpaces(noHttpOrig);
 
 	string textLower = ToAsciiLower(cleanText);
 	string origLower = ToAsciiLower(cleanOrig);
@@ -2840,18 +2998,24 @@ bool IsLikelyUrlEncodedOutput(string text, string originalText)
 	if (CountSubstr(textLower, "%0a") > CountSubstr(origLower, "%0a")) return true;
 	if (CountSubstr(textLower, "%0d") > CountSubstr(origLower, "%0d")) return true;
 
-	int newEmbeddedSpace = CountEmbeddedPercent20(textLower) - CountEmbeddedPercent20(origLower);
-	if (newEmbeddedSpace > 0) return true;
+	int newLeftAdjSpace = CountLeftAdjacentPercent20(textLower) - CountLeftAdjacentPercent20(origLower);
+	if (newLeftAdjSpace > 0) return true;
 
-	int newSpace = CountSubstr(textLower, "%20") - CountSubstr(origLower, "%20");
-	if (newSpace >= 2 && (text.find(" ") < 0 || CountLeftAdjacentPercent20(textLower) > CountLeftAdjacentPercent20(origLower))) return true;
+	bool hasNoSpace = noHttpText.find(" ") < 0;
+	if (hasNoSpace)
+	{
+		int newBridgedSpace = CountBridgedPercent20(ToAsciiLower(noHttpText)) - CountBridgedPercent20(ToAsciiLower(noHttpOrig));
+		if (newBridgedSpace > 0) return true;
+	}
+
+	int newSpace = CountStandalonePercent20(textLower) - CountStandalonePercent20(origLower);
 
 	int newCommonOther = 0;
 	int d1 = CountSubstr(textLower, "%2c") - CountSubstr(origLower, "%2c");
 	if (d1 > 0) newCommonOther += d1;
 	int d2 = CountSubstr(textLower, "%3f") - CountSubstr(origLower, "%3f");
 	if (d2 > 0) newCommonOther += d2;
-	int d3 = CountSubstr(textLower, "%21") - CountSubstr(origLower, "%21");
+	int d3 = CountLeftAdjacentEscape(textLower, "%21") - CountLeftAdjacentEscape(origLower, "%21");
 	if (d3 > 0) newCommonOther += d3;
 	int d4 = CountSubstr(textLower, "%2e") - CountSubstr(origLower, "%2e");
 	if (d4 > 0) newCommonOther += d4;
@@ -2859,11 +3023,11 @@ bool IsLikelyUrlEncodedOutput(string text, string originalText)
 	if (d5 > 0) newCommonOther += d5;
 	int d6 = CountSubstr(textLower, "%5c") - CountSubstr(origLower, "%5c");
 	if (d6 > 0) newCommonOther += d6;
-	int d7 = CountSubstr(textLower, "%27") - CountSubstr(origLower, "%27");
+	int d7 = CountLeftAdjacentEscape(textLower, "%27") - CountLeftAdjacentEscape(origLower, "%27");
 	if (d7 > 0) newCommonOther += d7;
 
 	if (newSpace >= 1 && newCommonOther >= 1) return true;
-	if (text.find(" ") < 0 && newCommonOther >= 2) return true;
+	if (hasNoSpace && newCommonOther >= 2) return true;
 
 	return false;
 }
