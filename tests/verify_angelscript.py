@@ -4018,6 +4018,67 @@ def run_part_b(suite: Suite, program: Program) -> None:
         out_d2_bare_jwt,
     )
 
+    # R6.3 audit regression: credentials ending in '=' must not be misparsed as key=value params
+    r63_bearer_equals_cases = [
+        ("lowercase padded token at end of line", "Bearer abcdef= ", "Bearer [REDACTED] ", ["abcdef"]),
+        ("lowercase padded token before comma", "Bearer abcdef=, next", "Bearer [REDACTED], next", ["abcdef"]),
+        ("uppercase padded token before word", "Bearer ABCDEFGH1234= rejected", "Bearer [REDACTED] rejected", ["ABCDEFGH1234"]),
+        ("token with '=' inside", "Bearer ABCDEFGH1234=xxxx", "Bearer [REDACTED]", ["ABCDEFGH1234", "xxxx"]),
+        ("JSON closing quote after '='", '{"note": "Bearer dXNlcjpwYXNz="}', '{"note": "Bearer [REDACTED]"}', ["dXNlcjpwYXNz"]),
+        (
+            "JSON closing quote before next field",
+            '{"note": "Bearer dXNlcjpwYXNz=", "x": 1}',
+            '{"note": "Bearer [REDACTED]", "x": 1}',
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "Authorization Bearer closing quote",
+            'Authorization: Bearer ABCDEFGH1234="}',
+            'Authorization: Bearer [REDACTED]"}',
+            ["ABCDEFGH1234"],
+        ),
+        (
+            "Authorization Token closing quote",
+            'Authorization: Token ABCDEFGH1234="}',
+            'Authorization: Token [REDACTED]"}',
+            ["ABCDEFGH1234"],
+        ),
+        (
+            "custom header Bearer closing quote",
+            'X-Auth: Bearer ABCDEFGH1234="}',
+            'X-Auth: Bearer [REDACTED]"}',
+            ["ABCDEFGH1234"],
+        ),
+        (
+            "quoted Bearer token param with space",
+            'Bearer token="part1 part2"',
+            'Bearer token="[REDACTED]"',
+            ["part1", "part2"],
+        ),
+        (
+            "quoted colon key/value with space",
+            'client_secret: "abc def"',
+            'client_secret: "[REDACTED]"',
+            ["abc", "def"],
+        ),
+    ]
+    for label, inp, expected, forbidden in r63_bearer_equals_cases:
+        vm.reset()
+        out_r63 = vm.call_func("RedactSecrets", inp)
+        leaked_r63 = [s for s in forbidden if s in out_r63]
+        suite.check(
+            "R6.3-Defect2",
+            f"R6.3 Bearer/redaction '=' boundary: {label}",
+            out_r63 == expected and len(leaked_r63) == 0,
+            f"expected={expected!r}, actual={out_r63!r}, leaked={leaked_r63}",
+        )
+        suite.eq(
+            "R6.3-Defect2-Idempotency",
+            f"Idempotent: R6.3 '{label}'",
+            vm.call_func("RedactSecrets", out_r63),
+            out_r63,
+        )
+
     vm.reset()
     d2_empty_expected = 'Authorization: Bearer token=""'
     out_d2_empty = vm.call_func("RedactSecrets", d2_empty_expected)
