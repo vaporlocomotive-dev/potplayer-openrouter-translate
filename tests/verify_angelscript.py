@@ -1150,17 +1150,17 @@ class ASString:
         return cnt
 
     def Trim(self, chars: Optional["ASString"] = None) -> "ASString":
-        strip_chars = chars.val if (chars is not None and chars.val) else b" \t\r\n\x0b\x0c"
+        strip_chars = chars.val if (chars is not None and chars.val) else b" "
         self.val = self.val.strip(strip_chars)
         return self.copy()
 
     def TrimLeft(self, chars: Optional["ASString"] = None) -> "ASString":
-        strip_chars = chars.val if (chars is not None and chars.val) else b" \t\r\n\x0b\x0c"
+        strip_chars = chars.val if (chars is not None and chars.val) else b" "
         self.val = self.val.lstrip(strip_chars)
         return self.copy()
 
     def TrimRight(self, chars: Optional["ASString"] = None) -> "ASString":
-        strip_chars = chars.val if (chars is not None and chars.val) else b" \t\r\n\x0b\x0c"
+        strip_chars = chars.val if (chars is not None and chars.val) else b" "
         self.val = self.val.rstrip(strip_chars)
         return self.copy()
 
@@ -1213,6 +1213,28 @@ class ASArray:
                 self.items.append(ASString(b""))
 
 
+INT_ARRAY_TYPES = {
+    "int", "uint", "int8", "uint8", "int16", "uint16",
+    "int32", "uint32", "int64", "uint64", "intptr", "uintptr",
+}
+
+
+class ASIntArray(ASArray):
+    def copy(self) -> "ASIntArray":
+        return ASIntArray(list(self.items))
+
+    def insertLast(self, val: Any) -> None:
+        self.items.append(int(val))
+
+    def resize(self, n: int) -> None:
+        n = int(n)
+        if n < len(self.items):
+            del self.items[n:]
+        else:
+            while len(self.items) < n:
+                self.items.append(0)
+
+
 class ASJsonValue:
     def __init__(self, data: Any = None) -> None:
         self.data = data
@@ -1227,16 +1249,16 @@ class ASJsonValue:
         return isinstance(self.data, bool)
 
     def isInt(self) -> bool:
-        return isinstance(self.data, int) and not isinstance(self.data, bool)
+        return isinstance(self.data, int) and not isinstance(self.data, bool) and -2147483648 <= self.data <= 2147483647
 
     def isUInt(self) -> bool:
-        return self.isInt() and self.data >= 0
+        return isinstance(self.data, int) and not isinstance(self.data, bool) and 0 <= self.data <= 4294967295
 
     def isInt64(self) -> bool:
-        return self.isInt()
+        return isinstance(self.data, int) and not isinstance(self.data, bool) and -9223372036854775808 <= self.data <= 9223372036854775807
 
     def isUInt64(self) -> bool:
-        return self.isUInt()
+        return isinstance(self.data, int) and not isinstance(self.data, bool) and 0 <= self.data <= 18446744073709551615
 
     def isFloat(self) -> bool:
         return isinstance(self.data, float)
@@ -1248,7 +1270,7 @@ class ASJsonValue:
         return (isinstance(self.data, (int, float)) and not isinstance(self.data, bool))
 
     def isIntegral(self) -> bool:
-        return self.isInt()
+        return isinstance(self.data, int) and not isinstance(self.data, bool)
 
     def isString(self) -> bool:
         return isinstance(self.data, str)
@@ -1269,10 +1291,26 @@ class ASJsonValue:
             return int(self.data)
         return 0
 
+    def asUInt(self) -> int:
+        if isinstance(self.data, bool):
+            return 1 if self.data else 0
+        if isinstance(self.data, (int, float)):
+            return int(self.data)
+        return 0
+
+    def asInt64(self) -> int:
+        return self.asInt()
+
+    def asUInt64(self) -> int:
+        return self.asUInt()
+
     def asDouble(self) -> float:
         if isinstance(self.data, (int, float)) and not isinstance(self.data, bool):
             return float(self.data)
         return 0.0
+
+    def asFloat(self) -> float:
+        return self.asDouble()
 
     def asBool(self) -> bool:
         return bool(self.data)
@@ -1310,11 +1348,15 @@ class ASJsonValue:
         return ASJsonValue(None)
 
 
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
 class ASJsonReader:
     def parse(self, raw: ASString, out_box: "VarBox") -> bool:
         try:
             text = raw.val.decode("utf-8")
-            parsed = json.loads(text)
+            parsed = json.loads(text, parse_constant=_reject_json_constant)
             out_box.val = ASJsonValue(parsed)
             return True
         except Exception:
@@ -1349,13 +1391,24 @@ def default_value_for_type(tname: str) -> Any:
         return 0
     if tname in ("double", "float"):
         return 0.0
-    if tname.startswith("array<"):
+    if tname.startswith("array<") and tname.endswith(">"):
+        inner = tname[6:-1].strip()
+        if inner in INT_ARRAY_TYPES:
+            return ASIntArray()
         return ASArray()
     if tname == "JsonValue":
         return ASJsonValue(None)
     if tname == "JsonReader":
         return ASJsonReader()
     return None
+
+
+def coerce_value_for_type(tname: str, val: Any) -> Any:
+    if tname.startswith("array<") and tname.endswith(">"):
+        inner = tname[6:-1].strip()
+        if inner in INT_ARRAY_TYPES and isinstance(val, ASArray) and not isinstance(val, ASIntArray):
+            return ASIntArray([int(x) for x in val.items])
+    return val
 
 
 def clone_value(val: Any) -> Any:
@@ -1395,6 +1448,7 @@ class ASInterpreter:
                 val = self._eval(g.init_expr, [])
             else:
                 val = default_value_for_type(g.type_name)
+            val = coerce_value_for_type(g.type_name, val)
             self.globals[g.name] = VarBox(clone_value(val))
 
     def reset(self) -> None:
@@ -1519,6 +1573,7 @@ class ASInterpreter:
                     val = clone_value(self._eval(item.init_expr, scopes))
                 else:
                     val = default_value_for_type(stmt.type_name)
+                val = coerce_value_for_type(stmt.type_name, val)
                 scopes[-1][item.name] = VarBox(val)
         elif isinstance(stmt, ExprStmt):
             self._eval(stmt.expr, scopes)
@@ -1764,6 +1819,16 @@ class ASInterpreter:
     def _call_builtin(self, name: str, args: List[Any]) -> Any:
         if name == "formatInt":
             return ASString(str(int(args[0])).encode("ascii"))
+        if name == "formatUInt":
+            val = int(args[0])
+            if val < 0:
+                val = val & 0xFFFFFFFFFFFFFFFF
+            text = str(val)
+            if len(args) > 2:
+                width = int(args[2])
+                if width > len(text):
+                    text = text.zfill(width)
+            return ASString(text.encode("ascii"))
         if name == "HostOpenConsole":
             self.console_opened = True
             return None
@@ -2036,6 +2101,7 @@ def run_part_a(suite: Suite) -> Tuple[Optional[Program], str]:
     func_ret_types: Dict[str, str] = {f.name: f.return_type for f in program.functions}
     func_ret_types.update({
         "formatInt": "string",
+        "formatUInt": "string",
         "HostGetContentHTTP": "string",
         "HostGetStatusHTTP": "int",
         "HostOpenHTTP": "uintptr",
@@ -2272,6 +2338,39 @@ def run_part_a(suite: Suite) -> Tuple[Optional[Program], str]:
     if on_fin:
         walk_ast(on_fin.body, lambda nd: fin_calls.append(nd.callee) if isinstance(nd, CallExpr) else None)
     suite.check("PartA-Invariants", "OnFinalize() calls ServerLogout()", "ServerLogout" in fin_calls, f"calls={fin_calls}")
+
+    # R6.2 Defect #6: extractErrorObjectMessage must check code.isUInt() before code.isInt64()
+    eem_decl_match = re.search(r"\bstring\s+extractErrorObjectMessage\b", as_source)
+    eem_start = eem_decl_match.start() if eem_decl_match else -1
+    eem_src = ""
+    if eem_start >= 0:
+        eem_brace = as_source.find("{", eem_start)
+        if eem_brace >= 0:
+            depth = 0
+            eem_end = -1
+            for pos in range(eem_brace, len(as_source)):
+                ch = as_source[pos]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        eem_end = pos + 1
+                        break
+            if eem_end > 0:
+                eem_src = as_source[eem_start:eem_end]
+    eem_uint_match = re.search(r"\bcode\s*\.\s*isUInt\s*\(\s*\)", eem_src)
+    eem_int64_match = re.search(r"\bcode\s*\.\s*isInt64\s*\(\s*\)", eem_src)
+    suite.check(
+        "PartA-Invariants",
+        "extractErrorObjectMessage checks code.isUInt() before code.isInt64()",
+        eem_start >= 0
+        and eem_uint_match is not None
+        and eem_int64_match is not None
+        and eem_uint_match.start() < eem_int64_match.start(),
+        f"eem_start={eem_start}, isUInt_pos={eem_uint_match.start() if eem_uint_match else -1}, "
+        f"isInt64_pos={eem_int64_match.start() if eem_int64_match else -1}",
+    )
 
     # StripUtf8Bom & IsNonVisibleContentPartType present and used
     strip_called = False
@@ -3424,6 +3523,697 @@ def run_part_b(suite: Suite, program: Program) -> None:
         and dst_ov_dbg == "UTF8"
         and len(vm.http_calls) == 0,
         f"out={out_ov_dbg!r}, src={src_ov_dbg!r}, dst={dst_ov_dbg!r}, http_calls={len(vm.http_calls)}",
+    )
+
+    # ------------------------------------------------------------------
+    # Round 6: Trim Fidelity, Collision, Redaction, JSON, SSE, Fence, Cap
+    # ------------------------------------------------------------------
+
+    # R6 Trim fidelity: real PotPlayer string::Trim() trims only ASCII space
+    vm.reset()
+    suite.eq(
+        "R6-TrimFidelity",
+        "CleanTranslatedText: <thought>plan</thought>\\n안녕하세요 -> 안녕하세요 under space-only Trim",
+        vm.call_func("CleanTranslatedText", "<thought>plan</thought>\n안녕하세요", "Korean", "Hello"),
+        "안녕하세요",
+    )
+    vm.reset()
+    suite.eq(
+        "R6-TrimFidelity",
+        "CleanTranslatedText: plan\\n</think>\\n안녕하세요 -> 안녕하세요 under space-only Trim",
+        vm.call_func("CleanTranslatedText", "plan\n</think>\n안녕하세요", "Korean", "Hello"),
+        "안녕하세요",
+    )
+    vm.reset()
+    suite.eq(
+        "R6-TrimFidelity",
+        "TrimWhitespace strips ASCII space/tab/CR/LF/VT/FF on both ends",
+        vm.call_func("TrimWhitespace", " \t\r\n\x0B\x0Cx \t\r\n\x0B\x0C"),
+        "x",
+    )
+    out_ws_r6, _, _ = run_translate(
+        vm, "\t\r\n ", "English", "Korean", [(200, make_chat_json("SHOULD_NOT_CALL"))]
+    )
+    suite.check(
+        "R6-TrimFidelity",
+        "Translate whitespace-only input returns '' with 0 HTTP calls",
+        out_ws_r6 == "" and len(vm.http_calls) == 0,
+        f"out={out_ws_r6!r}, http_calls={len(vm.http_calls)}",
+    )
+    trim_probe = ASString(b"\tx\t")
+    trim_probe.Trim()
+    suite.check(
+        "R6-TrimFidelity",
+        "Interpreter ASString.Trim() no-arg trims only ASCII space (PotPlayer fidelity)",
+        trim_probe.val == b"\tx\t" and ASString(b"  x  ").Trim().val == b"x",
+        f"probe={trim_probe.val!r}",
+    )
+
+    # R6 overlapping protected tokens
+    vm.reset()
+    overlap_text = "__POT_TAG__POT_TAG_99__"
+    suite.eq(
+        "R6-OverlapTokens",
+        "HasInvalidProtectedTokens detects overlapping __POT_TAG_99__",
+        vm.call_func("HasInvalidProtectedTokens", overlap_text, [], [], ""),
+        True,
+    )
+    suite.eq(
+        "R6-OverlapTokens",
+        "MaskProtectionTokensWithSpaces masks overlapping __POT_TAG_99__ to space",
+        vm.call_func("MaskProtectionTokensWithSpaces", overlap_text),
+        "__POT_TAG ",
+    )
+
+    # R6 extended redaction
+    r6_redaction_cases: List[Tuple[str, str, List[str]]] = [
+        ("R6: sk-proj- token", "Failed key sk-proj-abcdefghijklmnop1234", ["sk-proj-abcdefghijklmnop1234"]),
+        ("R6: sk-ant- token", "Failed key sk-ant-api03-abcdefghijklmnop", ["sk-ant-api03-abcdefghijklmnop"]),
+        ("R6: sk-svcacct- token", "Failed key sk-svcacct-abcdefghijklmnop", ["sk-svcacct-abcdefghijklmnop"]),
+        ("R6: gsk_ token", "Failed key gsk_abcdefghijklmnop", ["gsk_abcdefghijklmnop"]),
+        ("R6: hf_ token", "Failed key hf_abcdefghijklmnop", ["hf_abcdefghijklmnop"]),
+        ("R6: xai- token", "Failed key xai-abcdefghijklmnop", ["xai-abcdefghijklmnop"]),
+        ("R6: ghp_ token", "Failed key ghp_abcdefghijklmnop", ["ghp_abcdefghijklmnop"]),
+        ("R6: gho_ token", "Failed key gho_abcdefghijklmnop", ["gho_abcdefghijklmnop"]),
+        ("R6: github_pat_ token", "Failed key github_pat_11ABCDEFG_abcdefghijklmnop", ["github_pat_11ABCDEFG_abcdefghijklmnop"]),
+        ("R6: generic sk- long suffix", "Failed key sk-abcdefghijklmnop", ["sk-abcdefghijklmnop"]),
+        ("R6: Cookie header", "Cookie: session=secretcookie123", ["secretcookie123"]),
+        ("R6: Set-Cookie header", "Set-Cookie: session=secretset123", ["secretset123"]),
+        ("R6: auth_token colon", "auth_token: secretauth123", ["secretauth123"]),
+        ("R6: refresh_token colon", "refresh_token: secretrefresh123", ["secretrefresh123"]),
+        ("R6: client_secret colon", "client_secret: secretclient123", ["secretclient123"]),
+        ("R6: x-api-key equals", "x-api-key=secretxapi123", ["secretxapi123"]),
+        ("R6: x-auth-token equals", "x-auth-token=secretxauth123", ["secretxauth123"]),
+        ("R6: refresh_token equals", "refresh_token=secretrefresh123", ["secretrefresh123"]),
+        ("R6: client_secret equals", "client_secret=secretclient123", ["secretclient123"]),
+        ("R6: JSON-escaped api_key quote", r'{"api_key": "prov_secret_quote\"still_secret"}', ["prov_secret_quote", "still_secret"]),
+        ("R6: JSON-escaped api_key backslash", r'{"api_key": "prov_secret_slash\\still_secret"}', ["prov_secret_slash", "still_secret"]),
+        ("R6: escaped key api_key", r'{\"api_key\": \"prov_secret_escaped_value\"}', ["prov_secret_escaped_value"]),
+    ]
+    for label, inp, forbidden in r6_redaction_cases:
+        vm.reset()
+        out_r6_red = vm.call_func("RedactSecrets", inp)
+        leaked = [s for s in forbidden if s in out_r6_red]
+        suite.check("R6-ExtendedRedaction", label, len(leaked) == 0, f"leaked={leaked}, out={out_r6_red!r}")
+        out_r6_red2 = vm.call_func("RedactSecrets", out_r6_red)
+        suite.eq("R6-ExtendedRedaction-Idempotency", f"Idempotent: {label}", out_r6_red2, out_r6_red)
+
+    vm.reset()
+    short_in = "Model name sk-short stays visible"
+    suite.eq(
+        "R6-ExtendedRedaction",
+        "Generic sk- with <16 char suffix (sk-short) is NOT redacted",
+        vm.call_func("RedactSecrets", short_in),
+        short_in,
+    )
+    short15_in = "Model name sk-123456789012345 stays visible"
+    suite.eq(
+        "R6-ExtendedRedaction",
+        "Generic sk- with 15 char suffix is NOT redacted",
+        vm.call_func("RedactSecrets", short15_in),
+        short15_in,
+    )
+    long16_in = "Model name sk-1234567890123456 hidden"
+    long16_out = vm.call_func("RedactSecrets", long16_in)
+    suite.check(
+        "R6-ExtendedRedaction",
+        "Generic sk- with 16 char suffix IS redacted",
+        "sk-1234567890123456" not in long16_out,
+        f"out={long16_out!r}",
+    )
+
+    # R6 DebugReturn UTF-8-safe 512-byte cap
+    vm.reset()
+    vm.set_global("DebugMode", True)
+    long_debug = ("가" * 121) + ("😀" * 200)
+    out_dbg_cap = vm.call_func("DebugReturn", long_debug)
+    out_dbg_bytes = out_dbg_cap.encode("utf-8")
+    suite.check(
+        "R6-DebugReturnCap",
+        "DebugReturn truncates multi-byte Korean/emoji safely within 512-byte cap (+optional suffix)",
+        len(out_dbg_bytes) <= 536
+        and out_dbg_cap.endswith("...")
+        and "\ufffd" not in out_dbg_cap
+        and len(out_dbg_cap) < len(long_debug),
+        f"bytes={len(out_dbg_bytes)}, chars={len(out_dbg_cap)}, endsWithEllipsis={out_dbg_cap.endswith('...')}, hasReplacement={chr(0xFFFD) in out_dbg_cap}",
+    )
+    vm.reset()
+    vm.set_global("DebugMode", False)
+    suite.eq(
+        "R6-DebugReturnCap",
+        "DebugReturn returns '' when DebugMode=false",
+        vm.call_func("DebugReturn", "secret"),
+        "",
+    )
+
+    # R6.2 explicit CapUtf8Bytes boundary tests
+    cap_utf8_simple_cases: List[Tuple[str, str, int, str]] = [
+        ("maxBytes=0 -> ''", "abcdef", 0, ""),
+        ("maxBytes=-1 -> ''", "abcdef", -1, ""),
+        ("maxBytes=1 on ASCII", "abcdef", 1, "a"),
+        ("maxBytes=2 on ASCII", "abcdef", 2, "ab"),
+        ("maxBytes=3 on ASCII", "abcdef", 3, "abc"),
+        ("maxBytes=2 on 3-byte 가 -> ''", "가", 2, ""),
+        ("maxBytes=3 on 3-byte 가 -> 가", "가", 3, "가"),
+        ("maxBytes=3 on 4-byte 😀 -> ''", "😀", 3, ""),
+        ("maxBytes=4 on 4-byte 😀 -> 😀", "😀", 4, "😀"),
+    ]
+    for label, text, max_bytes, expected in cap_utf8_simple_cases:
+        vm.reset()
+        suite.eq(
+            "R6-CapUtf8Bytes",
+            f"CapUtf8Bytes {label}",
+            vm.call_func("CapUtf8Bytes", text, max_bytes),
+            expected,
+        )
+
+    cap_utf8_cut_cases: List[Tuple[str, str, int]] = [
+        ("2-byte é boundary cut at 10 bytes", "é" * 10, 10),
+        ("3-byte 가 boundary cut at 10 bytes", "가" * 10, 10),
+        ("4-byte 😀 boundary cut at 10 bytes", "😀" * 5, 10),
+        ("2-byte é boundary cut at 512 bytes", "é" * 300, 512),
+        ("3-byte 가 boundary cut at 512 bytes", "가" * 200, 512),
+        ("4-byte 😀 boundary cut at 512 bytes", "😀" * 150, 512),
+    ]
+    for label, text, max_bytes in cap_utf8_cut_cases:
+        vm.reset()
+        res_cap = vm.call_func("CapUtf8Bytes", text, max_bytes)
+        res_cap_bytes = res_cap.encode("utf-8")
+        suite.check(
+            "R6-CapUtf8Bytes",
+            f"CapUtf8Bytes {label}",
+            res_cap.endswith("...")
+            and len(res_cap_bytes) <= max_bytes
+            and "\ufffd" not in res_cap,
+            f"res={res_cap!r}, bytes={len(res_cap_bytes)}, maxBytes={max_bytes}",
+        )
+
+    # R6 finish_reason precedence
+    vm.reset()
+    suite.eq(
+        "R6-FinishReason",
+        "getFinishReason multi-choice [stop, error] -> error",
+        vm.call_func("getFinishReason", ASJsonValue({"choices": [{"finish_reason": "stop"}, {"finish_reason": "error"}]})),
+        "error",
+    )
+    suite.eq(
+        "R6-FinishReason",
+        "getFinishReason multi-choice [stop, content_filter] -> content_filter",
+        vm.call_func("getFinishReason", ASJsonValue({"choices": [{"finish_reason": "stop"}, {"finish_reason": "content_filter"}]})),
+        "content_filter",
+    )
+    suite.eq(
+        "R6-FinishReason",
+        "getFinishReason multi-choice [stop, length] -> length",
+        vm.call_func("getFinishReason", ASJsonValue({"choices": [{"finish_reason": "stop"}, {"finish_reason": "length"}]})),
+        "length",
+    )
+    suite.eq(
+        "R6-FinishReason",
+        "getFinishReason multi-choice [length, error] -> error",
+        vm.call_func("getFinishReason", ASJsonValue({"choices": [{"finish_reason": "length"}, {"finish_reason": "error"}]})),
+        "error",
+    )
+    ok, content, err = call_sse(
+        'data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":"length"}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"error"}]}\n\n'
+        'data: [DONE]\n\n'
+    )
+    suite.check(
+        "R6-FinishReason",
+        "SSE finish_reason length -> error precedence",
+        ok and ("OpenRouter stopped the response: error" in err) and content == "",
+        f"ok={ok}, content={content!r}, err={err!r}",
+    )
+    ok, content, err = call_sse(
+        'data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":"length"}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}\n\n'
+        'data: [DONE]\n\n'
+    )
+    suite.check(
+        "R6-FinishReason",
+        "SSE finish_reason length -> content_filter precedence",
+        ok and ("OpenRouter stopped the response: content_filter" in err) and content == "",
+        f"ok={ok}, content={content!r}, err={err!r}",
+    )
+
+    # R6 extractErrorObjectMessage numeric code ranges
+    r6_code_cases = [
+        ("code=5000000000 isInt64", 5000000000, "error code 5000000000"),
+        ("code=-32000000000 isInt64", -32000000000, "error code -32000000000"),
+        ("code=4294967295 isUInt", 4294967295, "error code 4294967295"),
+        ("code=10000000000000000000 isUInt64", 10000000000000000000, "error code 10000000000000000000"),
+    ]
+    for label, code_val, expected in r6_code_cases:
+        vm.reset()
+        suite.eq(
+            "R6-ErrorCode",
+            label,
+            vm.call_func("extractErrorObjectMessage", ASJsonValue({"code": code_val})),
+            expected,
+        )
+    suite.check(
+        "R6-ErrorCode",
+        "ASJsonValue strict integer range predicates",
+        not ASJsonValue(5000000000).isInt()
+        and ASJsonValue(5000000000).isInt64()
+        and ASJsonValue(-32000000000).isInt64()
+        and ASJsonValue(4294967295).isUInt()
+        and not ASJsonValue(4294967295).isInt()
+        and ASJsonValue(10000000000000000000).isUInt64()
+        and not ASJsonValue(10000000000000000000).isUInt()
+        and not ASJsonValue(10000000000000000000).isInt64(),
+        "strict range predicate mismatch",
+    )
+
+    # R6 JSON parser rejects NaN / Infinity / -Infinity
+    vm.reset()
+    for bad_json in ("NaN", "Infinity", "-Infinity", '{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}'):
+        raw_box = VarBox(ASJsonValue(None))
+        parsed_ok = ASJsonReader().parse(ASString(bad_json), raw_box)
+        suite.check(
+            "R6-JsonConstants",
+            f"ASJsonReader.parse rejects {bad_json}",
+            parsed_ok is False and raw_box.val.isNull(),
+            f"ok={parsed_ok}, val={raw_box.val.data!r}",
+        )
+
+    # R6 code fence stripping
+    vm.reset()
+    suite.eq(
+        "R6-CodeFence",
+        "StripMarkdownCodeFence strips 4-backtick ````ko block",
+        vm.call_func("StripMarkdownCodeFence", "````ko\n안녕하세요\n````"),
+        "안녕하세요",
+    )
+    vm.reset()
+    fence_nonlang_in = "```First line of subtitle\nSecond line\n```"
+    fence_nonlang_out = vm.call_func("StripMarkdownCodeFence", fence_nonlang_in)
+    suite.check(
+        "R6-CodeFence",
+        "StripMarkdownCodeFence does not delete 'First line of subtitle' from non-language opening line",
+        ("First line of subtitle" in fence_nonlang_out) and ("Second line" in fence_nonlang_out),
+        f"out={fence_nonlang_out!r}",
+    )
+
+    # R6 >1 MB response body safety cap
+    vm.reset()
+    vm.set_global("api_key", "sk-or-v1-test12345")
+    vm.set_global("DebugMode", False)
+    vm.set_http_responses([(200, "x" * 1048577)])
+    hdr_big = vm.call_func("BuildSendHeader")
+    res_big = vm.call_func("SendTranslationRequest", "https://openrouter.ai/api/v1/chat/completions", hdr_big, "sys", "hi")
+    err_big = vm.get_global("last_error")
+    suite.check(
+        "R6-ResponseCap",
+        "SendTranslationRequest rejects >1 MB response body with safety-limit error",
+        res_big == "" and "HTTP response exceeded 1 MB safety limit." in err_big,
+        f"res={res_big!r}, last_error={err_big!r}",
+    )
+
+    # R6 UTF-8 percent-encoded output rejected cleanly
+    out_pct_utf8, _, _ = run_translate(
+        vm,
+        "Hello",
+        "English",
+        "Korean",
+        [(200, make_chat_json("%EC%95%88%EB%85%95"))],
+        enable_retry=False,
+    )
+    pct_err = vm.get_global("last_error")
+    suite.check(
+        "R6-UrlEncoded",
+        "UTF-8 percent-encoded output %EC%95%88%EB%85%95 rejected cleanly with EnableQualityRetry=false",
+        out_pct_utf8 == "" and pct_err != "",
+        f"out={out_pct_utf8!r}, last_error={pct_err!r}",
+    )
+
+    # R6 Nested <think>/<thought> block depth handling and mismatched/unclosed rejection
+    suite.eq(
+        "R6-NestedThink",
+        "StripThinkBlocks strips nested <think><think>...</think></think> preserving prefix and suffix",
+        vm.call_func("StripThinkBlocks", "Prefix <think>outer <think>inner</think> more</think> Suffix"),
+        "Prefix  Suffix",
+    )
+    suite.eq(
+        "R6-NestedThink",
+        "StripThinkBlocks strips nested <think><thought>...</thought></think> preserving prefix and suffix",
+        vm.call_func("StripThinkBlocks", "Prefix <think>outer <thought>inner</thought> more</think> Suffix"),
+        "Prefix  Suffix",
+    )
+    unclosed_nested = "Visible <think>unclosed <think>inner</think> tail"
+    stripped_unclosed_nested = vm.call_func("StripThinkBlocks", unclosed_nested)
+    suite.check(
+        "R6-NestedThink",
+        "Unclosed nested <think><think>...</think> stays flagged by HasUnclosedThinkBlock",
+        vm.call_func("HasUnclosedThinkBlock", stripped_unclosed_nested) is True,
+        f"stripped={stripped_unclosed_nested!r}",
+    )
+    out_unclosed_nested, _, _ = run_translate(
+        vm, "Hello", "English", "Korean", [(200, make_chat_json(unclosed_nested))], enable_retry=False
+    )
+    suite.eq(
+        "R6-NestedThink",
+        "Translate rejects unclosed nested <think><think>...</think>",
+        out_unclosed_nested,
+        "",
+    )
+    mismatched_nested = "Prefix <think>a <thought>b</think> c</thought> Suffix"
+    stripped_mismatched_nested = vm.call_func("StripThinkBlocks", mismatched_nested)
+    suite.check(
+        "R6-NestedThink",
+        "Mismatched nested <think>...<thought>...</think>...</thought> stays flagged by HasUnclosedThinkBlock",
+        vm.call_func("HasUnclosedThinkBlock", stripped_mismatched_nested) is True,
+        f"stripped={stripped_mismatched_nested!r}",
+    )
+    out_mismatched_nested, _, _ = run_translate(
+        vm, "Hello", "English", "Korean", [(200, make_chat_json(mismatched_nested))], enable_retry=False
+    )
+    suite.eq(
+        "R6-NestedThink",
+        "Translate rejects mismatched nested <think>/<thought>",
+        out_mismatched_nested,
+        "",
+    )
+
+    # R6 Markup scanner bounds & Windows path span caching
+    long_ass = "{\\" + ("a" * 2500) + "}"
+    suite.eq(
+        "R6-MarkupBounds",
+        "FindAssTagEnd rejects oversized >2048-char ASS block",
+        vm.call_func("FindAssTagEnd", long_ass, 0),
+        -1,
+    )
+    win_path_protected, win_path_parts, _, win_path_overflow = call_protect(
+        "C:\\New\\Notes\\Name.txt line1\\Nline2"
+    )
+    suite.check(
+        "R6-MarkupBounds",
+        "ProtectMarkup skips multi-segment Windows path \\N while protecting standalone \\N",
+        win_path_overflow is False
+        and win_path_parts == ["\\N"]
+        and win_path_protected.startswith("C:\\New\\Notes\\Name.txt line1")
+        and win_path_protected.endswith("line2"),
+        f"protected={win_path_protected!r}, parts={win_path_parts!r}",
+    )
+
+    # ------------------------------------------------------------------
+    # Round 6.2 regression tests
+    # ------------------------------------------------------------------
+
+    # R6.2 Defect #1: hadPostSchemeQuote valQuote sync + idempotency
+    r62_d1_cases: List[Tuple[str, str, str]] = [
+        (
+            "R6.2-D1: Authorization Bearer escaped quote",
+            'Authorization: Bearer "sec\\"ret"',
+            'Authorization: Bearer "[REDACTED]"',
+        ),
+        (
+            "R6.2-D1: JSON Authorization Bearer escaped quotes",
+            r'{"Authorization": "Bearer \"secret\""}',
+            r'{"Authorization": "Bearer \"[REDACTED]\""}',
+        ),
+        (
+            "R6.2-D1: JSON Authorization Bearer double-escaped quote",
+            r'{"Authorization": "Bearer \"sec\\\"ret\""}',
+            r'{"Authorization": "Bearer \"[REDACTED]\""}',
+        ),
+        (
+            "R6.2-D1: bare Bearer escaped quote",
+            'Bearer "sec\\"ret"',
+            'Bearer "[REDACTED]"',
+        ),
+    ]
+    for label, inp, expected in r62_d1_cases:
+        vm.reset()
+        out_d1 = vm.call_func("RedactSecrets", inp)
+        suite.eq("R6.2-Defect1", label, out_d1, expected)
+        out_d1_2 = vm.call_func("RedactSecrets", out_d1)
+        suite.eq("R6.2-Defect1-Idempotency", f"Idempotent: {label}", out_d1_2, out_d1)
+
+    # R6.2 Defect #2: quoted param after auth scheme + idempotency
+    r62_d2_cases: List[Tuple[str, str, str, List[str]]] = [
+        (
+            "R6.2-D2: Bearer token escaped quote",
+            'Authorization: Bearer token="sec\\"ret"',
+            "token=",
+            ["sec", "ret"],
+        ),
+        (
+            "R6.2-D2: Bearer token comma secret",
+            'Authorization: Bearer token="my,secret"',
+            "token=",
+            ["my", "secret"],
+        ),
+        (
+            "R6.2-D2: Bearer token semicolon secret",
+            'Authorization: Bearer token="my;secret"',
+            "token=",
+            ["my", "secret"],
+        ),
+        (
+            "R6.2-D2: Bearer token space secret",
+            'Authorization: Bearer token="part1 part2"',
+            "token=",
+            ["part1", "part2"],
+        ),
+        (
+            "R6.2-D2: Bearer jwt space secret",
+            'Authorization: Bearer jwt="a b"',
+            "jwt=",
+            ["a b"],
+        ),
+        (
+            "R6.2-D2: JSON Token token quoted composite secret",
+            r'{"Authorization": "Token token=\"a b, c; d\""}',
+            "token=",
+            ["a b", "c", "d"],
+        ),
+    ]
+    for label, inp, must_keep, forbidden in r62_d2_cases:
+        vm.reset()
+        out_d2 = vm.call_func("RedactSecrets", inp)
+        leaked = [s for s in forbidden if s in out_d2]
+        suite.check(
+            "R6.2-Defect2",
+            label,
+            must_keep in out_d2 and "[REDACTED]" in out_d2 and len(leaked) == 0,
+            f"out={out_d2!r}, leaked={leaked}, must_keep={must_keep!r}",
+        )
+        out_d2_2 = vm.call_func("RedactSecrets", out_d2)
+        suite.eq("R6.2-Defect2-Idempotency", f"Idempotent: {label}", out_d2_2, out_d2)
+
+    vm.reset()
+    out_d2_bare_jwt = vm.call_func("RedactSecrets", 'Bearer jwt="a b"')
+    suite.eq(
+        "R6.2-Defect2",
+        "R6.2-D2: bare Bearer jwt space secret",
+        out_d2_bare_jwt,
+        'Bearer jwt="[REDACTED]"',
+    )
+    suite.eq(
+        "R6.2-Defect2-Idempotency",
+        "Idempotent: R6.2-D2 bare Bearer jwt space secret",
+        vm.call_func("RedactSecrets", out_d2_bare_jwt),
+        out_d2_bare_jwt,
+    )
+
+    vm.reset()
+    d2_empty_expected = 'Authorization: Bearer token=""'
+    out_d2_empty = vm.call_func("RedactSecrets", d2_empty_expected)
+    suite.eq(
+        "R6.2-Defect2",
+        "R6.2-D2: empty quoted token param unchanged",
+        out_d2_empty,
+        d2_empty_expected,
+    )
+    suite.eq(
+        "R6.2-Defect2-Idempotency",
+        "Idempotent: R6.2-D2 empty quoted token param",
+        vm.call_func("RedactSecrets", out_d2_empty),
+        out_d2_empty,
+    )
+
+    vm.reset()
+    out_d2_unclosed = vm.call_func("RedactSecrets", 'Authorization: Bearer token="unclosed')
+    suite.eq(
+        "R6.2-Defect2",
+        "R6.2-D2: unclosed quoted token param redacted preserving token=\"",
+        out_d2_unclosed,
+        'Authorization: Bearer token="[REDACTED]',
+    )
+    suite.eq(
+        "R6.2-Defect2-Idempotency",
+        "Idempotent: R6.2-D2 unclosed quoted token param",
+        vm.call_func("RedactSecrets", out_d2_unclosed),
+        out_d2_unclosed,
+    )
+
+    # R6.2 Defect #3: fused overlapping protected tokens
+    vm.reset()
+    suite.eq(
+        "R6.2-Defect3",
+        "HasInvalidProtectedTokens detects fused overlapping protected tokens",
+        vm.call_func(
+            "HasInvalidProtectedTokens",
+            "__POT_TAG_A__POT_TAG_99__",
+            ["<i>"],
+            ["__POT_TAG_A__"],
+            "<i>hi",
+        ),
+        True,
+    )
+    vm.reset()
+    suite.eq(
+        "R6.2-Defect3",
+        "MaskProtectionTokensWithSpaces masks fused overlapping tokens",
+        vm.call_func("MaskProtectionTokensWithSpaces", "__POT_TAG_A__POT_TAG_99__"),
+        "  ",
+    )
+    vm.reset()
+    suite.eq(
+        "R6.2-Defect3",
+        "MaskProtectionTokensWithSpaces masks fused token prefix keeping trailing text",
+        vm.call_func("MaskProtectionTokensWithSpaces", "__POT_TAG_A__POT_TAG_BROKEN"),
+        " POT_TAG_BROKEN",
+    )
+
+    # R6.2 Defect #4: 1 MB cap before BOM strip, glued boundary, repeated redaction
+    vm.reset()
+    vm.set_global("api_key", "sk-or-v1-test12345")
+    vm.set_global("DebugMode", False)
+    bom_big_body = b"\xEF\xBB\xBF" + b"x" * 1048574
+    suite.eq(
+        "R6.2-Defect4",
+        "Constructed BOM-prefixed response body is 1048577 raw bytes",
+        len(bom_big_body),
+        1048577,
+    )
+    vm.set_http_responses([(200, bom_big_body)])
+    hdr_bom_big = vm.call_func("BuildSendHeader")
+    res_bom_big = vm.call_func(
+        "SendTranslationRequest",
+        "https://openrouter.ai/api/v1/chat/completions",
+        hdr_bom_big,
+        "sys",
+        "hi",
+    )
+    err_bom_big = vm.get_global("last_error")
+    suite.check(
+        "R6.2-Defect4",
+        "SendTranslationRequest enforces 1 MB cap before BOM strip",
+        res_bom_big == "" and "HTTP response exceeded 1 MB safety limit." in err_bom_big,
+        f"res={res_bom_big!r}, last_error={err_bom_big!r}",
+    )
+
+    vm.reset()
+    glued_in = 'api_key:secret"token":"val"'
+    out_glued = vm.call_func("RedactSecrets", glued_in)
+    suite.check(
+        "R6.2-Defect4",
+        "RedactSecrets redacts glued api_key/token boundary secrets",
+        "secret" not in out_glued
+        and "val" not in out_glued
+        and out_glued.count("[REDACTED]") >= 2,
+        f"out={out_glued!r}",
+    )
+    suite.eq(
+        "R6.2-Defect4-Idempotency",
+        "Idempotent: glued api_key/token boundary",
+        vm.call_func("RedactSecrets", out_glued),
+        out_glued,
+    )
+
+    vm.reset()
+    repeated_in = "token=abc123 " * 150
+    out_repeated = vm.call_func("RedactSecrets", repeated_in)
+    suite.check(
+        "R6.2-Defect4",
+        "RedactSecrets handles 150 repeated token= secrets cleanly",
+        "abc123" not in out_repeated and out_repeated.count("[REDACTED]") == 150,
+        f"count={out_repeated.count('[REDACTED]')}, len={len(out_repeated)}",
+    )
+    suite.eq(
+        "R6.2-Defect4-Idempotency",
+        "Idempotent: 150 repeated token= secrets",
+        vm.call_func("RedactSecrets", out_repeated),
+        out_repeated,
+    )
+
+    # R6.2 Defect #5: asymmetric single-line code fence backticks
+    vm.reset()
+    suite.eq(
+        "R6.2-Defect5",
+        "StripMarkdownCodeFence leaves asymmetric backticks unchanged",
+        vm.call_func("StripMarkdownCodeFence", "```hello````"),
+        "```hello````",
+    )
+    vm.reset()
+    suite.eq(
+        "R6.2-Defect5",
+        "StripMarkdownCodeFence strips balanced single-line fence",
+        vm.call_func("StripMarkdownCodeFence", "```hello```"),
+        "hello",
+    )
+
+    # R6.2 Sibling PR #7 parity
+    vm.reset()
+    suite.eq(
+        "R6.2-PR7Parity",
+        "IsLikelyUrlEncodedOutput True: Wait.%20Stop please",
+        vm.call_func("IsLikelyUrlEncodedOutput", "Wait.%20Stop please", "wait stop please"),
+        True,
+    )
+    vm.reset()
+    suite.eq(
+        "R6.2-PR7Parity",
+        "IsLikelyUrlEncodedOutput True: token-token bridged %20 between protected tags",
+        vm.call_func(
+            "IsLikelyUrlEncodedOutput",
+            "__POT_TAG_A__Hello__POT_TAG_B__%20__POT_TAG_C__world__POT_TAG_D__",
+            "<i>Hello</i> <b>world</b>",
+        ),
+        True,
+    )
+    vm.reset()
+    suite.eq(
+        "R6.2-PR7Parity",
+        "IsLikelyUrlEncodedOutput True: protected tag bridged %20 before word",
+        vm.call_func(
+            "IsLikelyUrlEncodedOutput",
+            "__POT_TAG_A__Hello__POT_TAG_B__%20world again",
+            "<i>Hello</i> world again",
+        ),
+        True,
+    )
+    vm.reset()
+    suite.eq(
+        "R6.2-PR7Parity",
+        "IsLikelyUrlEncodedOutput False: protected <i>20%</i> %20 before word",
+        vm.call_func(
+            "IsLikelyUrlEncodedOutput",
+            "Hello __POT_TAG_A__%20__POT_TAG_B__ world",
+            "Hello <i>20%</i> world",
+        ),
+        False,
+    )
+    vm.reset()
+    suite.eq(
+        "R6.2-PR7Parity",
+        "IsLikelyUrlEncodedOutput False: Turkish %20 discount with protected <i>20%</i>",
+        vm.call_func(
+            "IsLikelyUrlEncodedOutput",
+            "__POT_TAG_A__%20__POT_TAG_B__ indirim",
+            "<i>20%</i> discount",
+        ),
+        False,
+    )
+    vm.reset()
+    suite.eq(
+        "R6.2-PR7Parity",
+        "StripThinkBlocks strips 200 repeated </think> closers",
+        vm.call_func("StripThinkBlocks", "</think>" * 200 + "ok"),
+        "ok",
     )
 
     # Ensure every opened HTTP handle was closed

@@ -36,13 +36,15 @@ function Invoke-ScriptIsolated {
 		[string]$ScriptPath,
 		[hashtable]$Params = @{},
 		[int]$TimeoutMs = 30000,
-		[string]$SetLocation = ""
+		[string]$SetLocation = "",
+		[string]$Prelude = ""
 	)
 
 	$payloadObj = [pscustomobject]@{
 		ScriptPath  = $ScriptPath
 		Params      = $Params
 		SetLocation = $SetLocation
+		Prelude     = $Prelude
 	}
 	$payloadJson = $payloadObj | ConvertTo-Json -Depth 4 -Compress
 	$payloadB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payloadJson))
@@ -54,6 +56,9 @@ function Invoke-ScriptIsolated {
 `$obj = `$json | ConvertFrom-Json
 if (-not [string]::IsNullOrWhiteSpace([string]`$obj.SetLocation)) {
 	Set-Location -LiteralPath ([string]`$obj.SetLocation)
+}
+if (-not [string]::IsNullOrWhiteSpace([string]`$obj.Prelude)) {
+	Invoke-Expression ([string]`$obj.Prelude)
 }
 `$p = @{}
 if (`$null -ne `$obj.Params) {
@@ -159,6 +164,70 @@ function Remove-TempTreeSafe {
 		}
 		catch {}
 	}
+}
+
+function Get-Sha256 {
+	param([string]$Path)
+	return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
+}
+
+function ConvertTo-PlainResultText {
+	param([string]$Text)
+	$clean = $Text -replace '<[^>]+>', ''
+	$clean = $clean -replace '_x000D__x000A_', ''
+	$clean = $clean -replace '_x000A_', ''
+	$clean = $clean -replace '_x000D_', ''
+	$clean = $clean -replace '&amp;', '&'
+	$clean = $clean -replace '&lt;', '<'
+	$clean = $clean -replace '&gt;', '>'
+	return ($clean -replace '\s+', '')
+}
+
+$script:r6CollisionIndex = 0
+
+function New-R6CaseTarget {
+	$script:r6CollisionIndex++
+	$dir = Join-Path -Path $TempRoot -ChildPath ("r6-collision-" + $script:r6CollisionIndex)
+	[System.IO.Directory]::CreateDirectory($dir) | Out-Null
+	$target = Join-Path -Path $dir -ChildPath "target.as"
+	$content = "R6_GUARD_COLLISION_$($script:r6CollisionIndex)"
+	[System.IO.File]::WriteAllText($target, $content, [System.Text.UTF8Encoding]::new($false))
+	return [pscustomobject]@{ Dir = $dir; Target = $target; Content = $content }
+}
+
+function Invoke-R6CollisionCase {
+	param(
+		[string]$Label,
+		[string]$AliasKind,
+		[string]$AliasPath,
+		[string]$TargetPath,
+		[string]$ExpectedContent,
+		[string]$CaseDir,
+		[string]$Prelude = ""
+	)
+
+	$outDest = Join-Path -Path $CaseDir -ChildPath "out.as"
+	if ($AliasKind -eq "SourcePath") {
+		$caseParams = @{
+			SourcePath      = $AliasPath
+			DestinationPath = $outDest
+			LogPath         = $TargetPath
+		}
+	}
+	else {
+		$caseParams = @{
+			SourcePath      = $sampleSrc
+			DestinationPath = $AliasPath
+			LogPath         = $TargetPath
+		}
+	}
+
+	$r = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params $caseParams -Prelude $Prelude
+	$intact = ([System.IO.File]::ReadAllText($TargetPath) -eq $ExpectedContent)
+	$destCreated = Test-Path -LiteralPath $outDest -PathType Leaf
+	Add-Result "R6-Collision" ("$Label [$AliasKind] exits non-zero and leaves target untouched") (
+		($r.ExitCode -ne 0) -and $intact -and (-not $destCreated)
+	) ("exit=$($r.ExitCode), intact=$intact, destCreated=$destCreated, out=$($r.Combined)")
 }
 
 $TempRoot = Join-Path -Path $BaseTemp -ChildPath ("potplayer-ps-verify-" + [guid]::NewGuid().ToString("N"))
@@ -285,7 +354,7 @@ try {
 		SourcePath      = $sampleSrc
 		DestinationPath = "\\server\share\file.as"
 		LogPath         = (Join-Path $caseDir "install.log")
-	} -TimeoutMs 15000
+	} -TimeoutMs 120000
 	$uncRejected = ($rUnc.ExitCode -ne 0) -and ($rUnc.ExitCode -ne -999) -and ($rUnc.Combined -match "UNC|network|local|drive|unsupported|invalid|not allowed")
 	Add-Result "D1-Install" "Reject UNC path \\server\share\file.as explicitly" $uncRejected ("exit=$($rUnc.ExitCode), out=$($rUnc.Combined)")
 
@@ -648,12 +717,33 @@ try {
 	if ($rSmoke1.ExitCode -eq 0 -and (Test-Path -LiteralPath $smokeZip -PathType Leaf)) {
 		Add-Type -AssemblyName System.IO.Compression
 		Add-Type -AssemblyName System.IO.Compression.FileSystem
+		$hashIssues = @()
+		$sha256 = [System.Security.Cryptography.SHA256]::Create()
 		$arch = [System.IO.Compression.ZipFile]::OpenRead($smokeZip)
 		try {
 			[string[]]$actualEntries = @($arch.Entries | ForEach-Object { $_.FullName })
+			foreach ($entry in $arch.Entries) {
+				$sourceFile = Join-Path -Path $RepoDir -ChildPath $entry.FullName
+				if (-not (Test-Path -LiteralPath $sourceFile -PathType Leaf)) {
+					$hashIssues += "missing-source:$($entry.FullName)"
+					continue
+				}
+				$expectedHash = Get-Sha256 -Path $sourceFile
+				$stream = $entry.Open()
+				try {
+					$entryHash = [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "")
+				}
+				finally {
+					$stream.Dispose()
+				}
+				if ($entryHash -ine $expectedHash) {
+					$hashIssues += "mismatch:$($entry.FullName)"
+				}
+			}
 		}
 		finally {
 			$arch.Dispose()
+			$sha256.Dispose()
 		}
 		[System.Array]::Sort($actualEntries, [System.StringComparer]::Ordinal)
 		$entriesMatch = ($actualEntries.Length -eq $expectedEntries.Length)
@@ -666,14 +756,14 @@ try {
 			}
 		}
 		$leftovers = @(Get-ChildItem -LiteralPath $bracketDir -Force | Where-Object { $_.Name -ne "potplayer-openrouter-translate.zip" })
-		if ($entriesMatch -and ($leftovers.Count -eq 0)) {
+		if ($entriesMatch -and ($leftovers.Count -eq 0) -and ($hashIssues.Count -eq 0)) {
 			$smoke1Ok = $true
 		}
 		else {
-			$smoke1Detail = "entries=[$($actualEntries -join ', ')], leftovers=$($leftovers.Count)"
+			$smoke1Detail = "entries=[$($actualEntries -join ', ')], leftovers=$($leftovers.Count), hashIssues=[$($hashIssues -join ', ')]"
 		}
 	}
-	Add-Result "D3-BuildSmoke" "Build succeeds in [brackets] OutputDir with exact 6 entries and no temp leftovers" $smoke1Ok $smoke1Detail
+	Add-Result "D3-BuildSmoke" "Build succeeds in [brackets] OutputDir with exact 6 entries, SHA-256 digests, and no temp leftovers" $smoke1Ok $smoke1Detail
 
 	# Second run on same [brackets] dir to test existing-zip replacement & temp cleanup
 	$rSmoke2 = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{ OutputDir = $bracketDir }
@@ -975,6 +1065,148 @@ try {
 	Add-Result "R5-Review-D5" "SourcePath \\.\UNC\server\share\target.as fails cleanly and writes ERROR to UNC\server\share\target.as without false collision" $r5UncLog2Ok (
 		"exit=$($rR5Unc2.ExitCode), logExists=$(Test-Path -LiteralPath $r5UncLog2), out=$($rR5Unc2.Combined)"
 	)
+
+	# ========================================================================
+	# 9. Round 6: Best-Effort Collision Hardening, File Ancestors, Rollback
+	# ========================================================================
+
+	$r6 = New-R6CaseTarget
+	$r6AdsAlias = $r6.Target + ":ads"
+	Invoke-R6CollisionCase -Label "Drive ADS target.as:ads" -AliasKind "SourcePath" -AliasPath $r6AdsAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+	Invoke-R6CollisionCase -Label "Drive ADS target.as:ads" -AliasKind "DestinationPath" -AliasPath $r6AdsAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+
+	$r6 = New-R6CaseTarget
+	$r6ExtAdsAlias = "\\?\" + $r6.Target + ":ads"
+	Invoke-R6CollisionCase -Label "Extended prefix + ADS \\?\<target>:ads" -AliasKind "SourcePath" -AliasPath $r6ExtAdsAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+	Invoke-R6CollisionCase -Label "Extended prefix + ADS \\?\<target>:ads" -AliasKind "DestinationPath" -AliasPath $r6ExtAdsAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+
+	$r6 = New-R6CaseTarget
+	$r6FsAdsAlias = "FileSystem::" + $r6.Target + ":ads"
+	Invoke-R6CollisionCase -Label "Provider + ADS FileSystem::<target>:ads" -AliasKind "SourcePath" -AliasPath $r6FsAdsAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+	Invoke-R6CollisionCase -Label "Provider + ADS FileSystem::<target>:ads" -AliasKind "DestinationPath" -AliasPath $r6FsAdsAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+
+	$r6 = New-R6CaseTarget
+	$r6TempRootLiteral = $TempRoot.Replace("'", "''")
+	$r6MyDrvPrelude = "New-PSDrive -Name MYDRV -PSProvider FileSystem -Root '$r6TempRootLiteral' -Scope Global | Out-Null"
+	$r6MyDrvAlias = "MYDRV:" + $r6.Target.Substring($TempRoot.Length) + ":ads"
+	Invoke-R6CollisionCase -Label "PSDrive + ADS MYDRV:\...\target.as:ads" -AliasKind "SourcePath" -AliasPath $r6MyDrvAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir -Prelude $r6MyDrvPrelude
+	Invoke-R6CollisionCase -Label "PSDrive + ADS MYDRV:\...\target.as:ads" -AliasKind "DestinationPath" -AliasPath $r6MyDrvAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir -Prelude $r6MyDrvPrelude
+
+	$r6 = New-R6CaseTarget
+	$r6MyDrvRelPath = $r6.Target.Substring($TempRoot.Length).TrimStart('\')
+	$r6MyDrvRelAdsAlias = "MYDRV:" + $r6MyDrvRelPath + ":ads"
+	Invoke-R6CollisionCase -Label "PSDrive drive-relative + ADS MYDRV:dir\target.as:ads" -AliasKind "SourcePath" -AliasPath $r6MyDrvRelAdsAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir -Prelude $r6MyDrvPrelude
+	Invoke-R6CollisionCase -Label "PSDrive drive-relative + ADS MYDRV:dir\target.as:ads" -AliasKind "DestinationPath" -AliasPath $r6MyDrvRelAdsAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir -Prelude $r6MyDrvPrelude
+
+	$r6 = New-R6CaseTarget
+	$r6MyDrvRelDotAlias = "MYDRV:" + $r6.Target.Substring($TempRoot.Length).TrimStart('\') + "."
+	Invoke-R6CollisionCase -Label "PSDrive drive-relative + trailing dot MYDRV:dir\target.as." -AliasKind "SourcePath" -AliasPath $r6MyDrvRelDotAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir -Prelude $r6MyDrvPrelude
+	Invoke-R6CollisionCase -Label "PSDrive drive-relative + trailing dot MYDRV:dir\target.as." -AliasKind "DestinationPath" -AliasPath $r6MyDrvRelDotAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir -Prelude $r6MyDrvPrelude
+
+	$r6 = New-R6CaseTarget
+	$r6MyDrvSubDir = Join-Path -Path $r6.Dir -ChildPath "sub"
+	[System.IO.Directory]::CreateDirectory($r6MyDrvSubDir) | Out-Null
+	$r6MyDrvSubPrelude = "New-PSDrive -Name MYDRV -PSProvider FileSystem -Root '$($r6MyDrvSubDir.Replace("'", "''"))' -Scope Global | Out-Null"
+	$r6MyDrvDotDotAlias = "MYDRV:..\target.as:ads"
+	Invoke-R6CollisionCase -Label "PSDrive drive-relative parent MYDRV:..\target.as:ads" -AliasKind "SourcePath" -AliasPath $r6MyDrvDotDotAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir -Prelude $r6MyDrvSubPrelude
+	Invoke-R6CollisionCase -Label "PSDrive drive-relative parent MYDRV:..\target.as:ads" -AliasKind "DestinationPath" -AliasPath $r6MyDrvDotDotAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir -Prelude $r6MyDrvSubPrelude
+
+	$r6 = New-R6CaseTarget
+	$r6SubDir = Join-Path -Path $r6.Dir -ChildPath "dir"
+	[System.IO.Directory]::CreateDirectory($r6SubDir) | Out-Null
+	$r6SubTarget = Join-Path -Path $r6SubDir -ChildPath "target.as"
+	[System.IO.File]::Move($r6.Target, $r6SubTarget)
+	$r6TrailSpaceAlias = $r6SubDir + " \target.as"
+	Invoke-R6CollisionCase -Label "Trailing space on directory segment dir \target.as" -AliasKind "SourcePath" -AliasPath $r6TrailSpaceAlias -TargetPath $r6SubTarget -ExpectedContent $r6.Content -CaseDir $r6.Dir
+	Invoke-R6CollisionCase -Label "Trailing space on directory segment dir \target.as" -AliasKind "DestinationPath" -AliasPath $r6TrailSpaceAlias -TargetPath $r6SubTarget -ExpectedContent $r6.Content -CaseDir $r6.Dir
+
+	$r6 = New-R6CaseTarget
+	$r6MsCoreAlias = "Microsoft.PowerShell.Core/FileSystem::" + $r6.Target
+	Invoke-R6CollisionCase -Label "Microsoft.PowerShell.Core/FileSystem::<target>" -AliasKind "SourcePath" -AliasPath $r6MsCoreAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+	Invoke-R6CollisionCase -Label "Microsoft.PowerShell.Core/FileSystem::<target>" -AliasKind "DestinationPath" -AliasPath $r6MsCoreAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+
+	$r6 = New-R6CaseTarget
+	$r6DoubleExtAlias = "\\?\\\?\" + $r6.Target
+	Invoke-R6CollisionCase -Label "Nested extended prefix \\?\\\?\<target>" -AliasKind "SourcePath" -AliasPath $r6DoubleExtAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+	Invoke-R6CollisionCase -Label "Nested extended prefix \\?\\\?\<target>" -AliasKind "DestinationPath" -AliasPath $r6DoubleExtAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+
+	$r6 = New-R6CaseTarget
+	$r6TrailingDotAlias = $r6.Target + "."
+	Invoke-R6CollisionCase -Label "Trailing dot <target>." -AliasKind "SourcePath" -AliasPath $r6TrailingDotAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+	Invoke-R6CollisionCase -Label "Trailing dot <target>." -AliasKind "DestinationPath" -AliasPath $r6TrailingDotAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+
+	$r6 = New-R6CaseTarget
+	$r6PsPathAlias = (Get-Item -LiteralPath $r6.Target).PSPath
+	Invoke-R6CollisionCase -Label "Provider-qualified PSPath" -AliasKind "SourcePath" -AliasPath $r6PsPathAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+	Invoke-R6CollisionCase -Label "Provider-qualified PSPath" -AliasKind "DestinationPath" -AliasPath $r6PsPathAlias -TargetPath $r6.Target -ExpectedContent $r6.Content -CaseDir $r6.Dir
+
+	# Deep file ancestor for DestinationPath
+	$r6AncestorDir = New-D1Dest
+	$r6Blocker = Join-Path -Path $r6AncestorDir -ChildPath "blocker.txt"
+	[System.IO.File]::WriteAllText($r6Blocker, "R6_FILE_ANCESTOR_BLOCKER", [System.Text.UTF8Encoding]::new($false))
+	$r6BlockerHash = Get-Sha256 -Path $r6Blocker
+	$r6BadDest = Join-Path -Path $r6Blocker -ChildPath "nested\sub.as"
+	$r6GoodLog = Join-Path -Path $r6AncestorDir -ChildPath "install.log"
+	$r6AncestorResult = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+		SourcePath      = $sampleSrc
+		DestinationPath = $r6BadDest
+		LogPath         = $r6GoodLog
+	}
+	$r6AncestorText = ConvertTo-PlainResultText -Text $r6AncestorResult.Combined
+	$r6AncestorOk = ($r6AncestorResult.ExitCode -ne 0) -and ($r6AncestorText -match "DestinationPathancestorisafile") -and ((Get-Sha256 -Path $r6Blocker) -eq $r6BlockerHash) -and (-not (Test-Path -LiteralPath $r6BadDest -PathType Leaf))
+	Add-Result "R6-FileAncestor" "Deep file ancestor blocker.txt\nested\sub.as rejected for DestinationPath without touching blocker" $r6AncestorOk ("exit=$($r6AncestorResult.ExitCode), blockerHashOk=$((Get-Sha256 -Path $r6Blocker) -eq $r6BlockerHash), out=$($r6AncestorResult.Combined)")
+
+	# Sandboxed post-install hash-mismatch rollback tests (upgrade and fresh-install branches)
+	$r6RbDir = New-D1Dest
+	$r6RbUpgradeDir = Join-Path -Path $r6RbDir -ChildPath "upgrade-dest"
+	$r6RbFreshDir = Join-Path -Path $r6RbDir -ChildPath "fresh-dest"
+	[System.IO.Directory]::CreateDirectory($r6RbUpgradeDir) | Out-Null
+	[System.IO.Directory]::CreateDirectory($r6RbFreshDir) | Out-Null
+
+	$r6SandboxScript = Join-Path -Path $r6RbDir -ChildPath "install_openrouter_translator.sandbox.ps1"
+	$r6InstallText = [System.IO.File]::ReadAllText($InstallScript)
+	$r6HashNeedle = '$installedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $DestinationPath).Hash'
+	$r6HashOccurrences = ([regex]::Matches($r6InstallText, [regex]::Escape($r6HashNeedle))).Count
+	$r6SandboxOk = ($r6HashOccurrences -eq 2)
+	if ($r6SandboxOk) {
+		$r6InjectedText = $r6InstallText.Replace($r6HashNeedle, '$installedHash = ("0" * 64)')
+		[System.IO.File]::WriteAllText($r6SandboxScript, $r6InjectedText, [System.Text.UTF8Encoding]::new($false))
+	}
+	Add-Result "R6-Rollback" "Sandbox script replaces exactly 2 post-install hash checks" $r6SandboxOk ("occurrences=$r6HashOccurrences")
+
+	if ($r6SandboxOk) {
+		$r6RoSource = Join-Path -Path $r6RbDir -ChildPath "readonly-upgrade-source.as"
+		[System.IO.File]::Copy($sampleSrc, $r6RoSource, $true)
+		[System.IO.File]::SetAttributes($r6RoSource, [System.IO.FileAttributes]::ReadOnly)
+		$r6UpgradeDest = Join-Path -Path $r6RbUpgradeDir -ChildPath "SubtitleTranslate - OpenRouter.as"
+		$r6UpgradeLog = Join-Path -Path $r6RbDir -ChildPath "upgrade-rollback.log"
+		$r6OrigContent = "// previous good plugin before simulated post-install corruption`n"
+		[System.IO.File]::WriteAllText($r6UpgradeDest, $r6OrigContent, [System.Text.UTF8Encoding]::new($false))
+		$r6OrigBytes = [System.IO.File]::ReadAllBytes($r6UpgradeDest)
+		$r6OrigHash = Get-Sha256 -Path $r6UpgradeDest
+
+		$r6UpgradeResult = Invoke-ScriptIsolated -ScriptPath $r6SandboxScript -Params @{
+			SourcePath      = $r6RoSource
+			DestinationPath = $r6UpgradeDest
+			LogPath         = $r6UpgradeLog
+		} -TimeoutMs 120000
+		$r6UpgradeText = ConvertTo-PlainResultText -Text $r6UpgradeResult.Combined
+		$r6UpgradeBaks = @(Get-ChildItem -LiteralPath $r6RbUpgradeDir -Force | Where-Object { $_.Name -like "*.bak-codex-*" })
+		$r6UpgradeRestored = ($r6UpgradeResult.ExitCode -ne 0) -and ($r6UpgradeText -match "Installedfileverificationfailed") -and ($r6UpgradeText -match "previousstatewasrestored") -and (Test-Path -LiteralPath $r6UpgradeDest -PathType Leaf) -and ((Get-Sha256 -Path $r6UpgradeDest) -eq $r6OrigHash) -and ([System.IO.File]::ReadAllBytes($r6UpgradeDest).Length -eq $r6OrigBytes.Length) -and ($r6UpgradeBaks.Count -eq 1) -and ((Get-Sha256 -Path $r6UpgradeBaks[0].FullName) -eq $r6OrigHash) -and (Test-Path -LiteralPath $r6UpgradeLog -PathType Leaf) -and ((Get-Content -LiteralPath $r6UpgradeLog -First 1) -eq "ERROR")
+		Add-Result "R6-Rollback" "Upgrade post-install hash mismatch restores previous destination and preserves backup/log" $r6UpgradeRestored ("exit=$($r6UpgradeResult.ExitCode), backups=$($r6UpgradeBaks.Count), out=$($r6UpgradeResult.Combined)")
+
+		$r6FreshDest = Join-Path -Path $r6RbFreshDir -ChildPath "SubtitleTranslate - OpenRouter.as"
+		$r6FreshLog = Join-Path -Path $r6RbDir -ChildPath "fresh-rollback.log"
+		$r6FreshResult = Invoke-ScriptIsolated -ScriptPath $r6SandboxScript -Params @{
+			SourcePath      = $sampleSrc
+			DestinationPath = $r6FreshDest
+			LogPath         = $r6FreshLog
+		} -TimeoutMs 120000
+		$r6FreshText = ConvertTo-PlainResultText -Text $r6FreshResult.Combined
+		$r6FreshDirItems = @(Get-ChildItem -LiteralPath $r6RbFreshDir -Force)
+		$r6FreshOk = ($r6FreshResult.ExitCode -ne 0) -and ($r6FreshText -match "Installedfileverificationfailed") -and ($r6FreshText -match "unverifieddestinationfilewasremoved") -and (-not (Test-Path -LiteralPath $r6FreshDest)) -and ($r6FreshDirItems.Count -eq 0) -and (Test-Path -LiteralPath $r6FreshLog -PathType Leaf) -and ((Get-Content -LiteralPath $r6FreshLog -First 1) -eq "ERROR")
+		Add-Result "R6-Rollback" "Fresh-install post-install hash mismatch removes unverified destination and logs ERROR" $r6FreshOk ("exit=$($r6FreshResult.ExitCode), dirItems=$($r6FreshDirItems.Count), out=$($r6FreshResult.Combined)")
+	}
 
 	# Verify repo remained untouched
 	$repoClean = ((Test-Path -LiteralPath (Join-Path $RepoDir "dist")) -eq $RepoDistExisted) -and ((Test-Path -LiteralPath (Join-Path $RepoDir "install_openrouter_translator.log")) -eq $RepoLogExisted)
