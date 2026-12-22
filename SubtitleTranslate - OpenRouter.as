@@ -826,6 +826,122 @@ string RedactTokenWithPrefix(string text, string prefixLower, int minSuffixLen =
 	return outText;
 }
 
+bool TryParseQuotedParam(string text, int valueStart, string valQuote, string keyQuote, string mask, int &out newValueStart, string &out newValQuote, int &out forcedValueEnd)
+{
+	newValueStart = valueStart;
+	newValQuote = valQuote;
+	forcedValueEnd = -1;
+
+	int len = text.length();
+	int probeEnd = valueStart;
+	while (probeEnd < len)
+	{
+		string ch = text.substr(probeEnd, 1);
+		if (IsSecretDelimiter(ch)) break;
+		probeEnd++;
+	}
+
+	if (probeEnd - 1 <= valueStart ||
+		text.substr(probeEnd - 1, 1) != "=" ||
+		text.substr(valueStart, probeEnd - 1 - valueStart).find("=") >= 0)
+	{
+		return false;
+	}
+
+	string innerQuote = "";
+	if (probeEnd + 1 < len && (text.substr(probeEnd, 2) == "\\\"" || text.substr(probeEnd, 2) == "\\'"))
+	{
+		innerQuote = text.substr(probeEnd, 2);
+	}
+	else if (probeEnd < len && (text.substr(probeEnd, 1) == "\"" || text.substr(probeEnd, 1) == "'"))
+	{
+		innerQuote = text.substr(probeEnd, 1);
+	}
+
+	if (innerQuote.empty() || innerQuote == valQuote || (valQuote.empty() && innerQuote == keyQuote))
+	{
+		return false;
+	}
+
+	int candidateStart = probeEnd + innerQuote.length();
+	int candidateEnd = candidateStart;
+	if (candidateStart + mask.length() <= len && text.substr(candidateStart, mask.length()) == mask)
+	{
+		candidateEnd = candidateStart + mask.length();
+	}
+	else
+	{
+		while (candidateEnd < len)
+		{
+			string ch = text.substr(candidateEnd, 1);
+			if (ch == "\r" || ch == "\n") break;
+			if (innerQuote == "\"" || innerQuote == "'")
+			{
+				if (ch == "\\" && candidateEnd + 1 < len)
+				{
+					string nextCh = text.substr(candidateEnd + 1, 1);
+					if (nextCh == "\"" || nextCh == "'" || nextCh == "\\")
+					{
+						candidateEnd += 2;
+						continue;
+					}
+				}
+				if (ch == innerQuote) break;
+			}
+			else
+			{
+				if (ch == "\\")
+				{
+					int bsCount = 0;
+					while (candidateEnd + bsCount < len && text.substr(candidateEnd + bsCount, 1) == "\\")
+					{
+						bsCount++;
+					}
+					int afterBs = candidateEnd + bsCount;
+					if (afterBs < len && (text.substr(afterBs, 1) == "\"" || text.substr(afterBs, 1) == "'"))
+					{
+						if (text.substr(candidateEnd, bsCount + 1) == innerQuote) break;
+						if (bsCount >= 3 && bsCount % 2 == 1)
+						{
+							candidateEnd += bsCount + 1;
+							continue;
+						}
+						if (bsCount >= 2 && bsCount % 2 == 0)
+						{
+							candidateEnd += bsCount;
+							continue;
+						}
+					}
+					else if (bsCount >= 2 && bsCount % 2 == 0)
+					{
+						candidateEnd += bsCount;
+						continue;
+					}
+				}
+				if ((innerQuote == "\\\"" && ch == "\"") || (innerQuote == "\\'" && ch == "'")) break;
+				if ((valQuote == "\"" || valQuote == "'") && ch == valQuote) break;
+			}
+			candidateEnd++;
+		}
+	}
+
+	if (candidateEnd + innerQuote.length() <= len &&
+		text.substr(candidateEnd, innerQuote.length()) == innerQuote)
+	{
+		newValueStart = candidateStart;
+		newValQuote = innerQuote;
+		forcedValueEnd = candidateEnd;
+		return true;
+	}
+	if (candidateEnd > candidateStart)
+	{
+		newValueStart = candidateStart;
+		newValQuote = innerQuote;
+		return true;
+	}
+	return false;
+}
+
 string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, bool preserveAuthScheme)
 {
 	if (text.empty() || prefixLower.empty()) return text;
@@ -979,6 +1095,20 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			}
 		}
 
+		int forcedValueEnd = -1;
+		if (valQuote.empty())
+		{
+			int parsedStart = valueStart;
+			string parsedQuote = valQuote;
+			int parsedEnd = -1;
+			if (TryParseQuotedParam(text, valueStart, valQuote, "", mask, parsedStart, parsedQuote, parsedEnd))
+			{
+				valueStart = parsedStart;
+				valQuote = parsedQuote;
+				forcedValueEnd = parsedEnd;
+			}
+		}
+
 		if (valueStart + mask.length() <= len && text.substr(valueStart, mask.length()) == mask)
 		{
 			pos = valueStart + mask.length();
@@ -986,58 +1116,65 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 		}
 
 		int valueEnd = valueStart;
-		while (valueEnd < len)
+		if (forcedValueEnd >= valueStart)
 		{
-			string ch = text.substr(valueEnd, 1);
-			if (valQuote == "\"" || valQuote == "'")
+			valueEnd = forcedValueEnd;
+		}
+		else
+		{
+			while (valueEnd < len)
 			{
-				if (ch == "\\" && valueEnd + 1 < len)
+				string ch = text.substr(valueEnd, 1);
+				if (valQuote == "\"" || valQuote == "'")
 				{
-					string nextCh = text.substr(valueEnd + 1, 1);
-					if (nextCh == "\"" || nextCh == "'" || nextCh == "\\")
+					if (ch == "\\" && valueEnd + 1 < len)
 					{
-						valueEnd += 2;
-						continue;
-					}
-				}
-				if (ch == "\r" || ch == "\n" || ch == valQuote) break;
-				valueEnd++;
-				continue;
-			}
-			else if (valQuote == "\\\"" || valQuote == "\\'")
-			{
-				if (ch == "\\")
-				{
-					int bsCount = 0;
-					while (valueEnd + bsCount < len && text.substr(valueEnd + bsCount, 1) == "\\")
-					{
-						bsCount++;
-					}
-					int afterBs = valueEnd + bsCount;
-					if (afterBs < len && (text.substr(afterBs, 1) == "\"" || text.substr(afterBs, 1) == "'"))
-					{
-						if (text.substr(valueEnd, bsCount + 1) == valQuote) break;
-						if (bsCount >= 3 && bsCount % 2 == 1)
+						string nextCh = text.substr(valueEnd + 1, 1);
+						if (nextCh == "\"" || nextCh == "'" || nextCh == "\\")
 						{
-							valueEnd += bsCount + 1;
+							valueEnd += 2;
 							continue;
 						}
-						if (bsCount >= 2 && bsCount % 2 == 0)
+					}
+					if (ch == "\r" || ch == "\n" || ch == valQuote) break;
+					valueEnd++;
+					continue;
+				}
+				else if (valQuote == "\\\"" || valQuote == "\\'")
+				{
+					if (ch == "\\")
+					{
+						int bsCount = 0;
+						while (valueEnd + bsCount < len && text.substr(valueEnd + bsCount, 1) == "\\")
+						{
+							bsCount++;
+						}
+						int afterBs = valueEnd + bsCount;
+						if (afterBs < len && (text.substr(afterBs, 1) == "\"" || text.substr(afterBs, 1) == "'"))
+						{
+							if (text.substr(valueEnd, bsCount + 1) == valQuote) break;
+							if (bsCount >= 3 && bsCount % 2 == 1)
+							{
+								valueEnd += bsCount + 1;
+								continue;
+							}
+							if (bsCount >= 2 && bsCount % 2 == 0)
+							{
+								valueEnd += bsCount;
+								continue;
+							}
+						}
+						else if (bsCount >= 2 && bsCount % 2 == 0)
 						{
 							valueEnd += bsCount;
 							continue;
 						}
+						break;
 					}
-					else if (bsCount >= 2 && bsCount % 2 == 0)
-					{
-						valueEnd += bsCount;
-						continue;
-					}
-					break;
 				}
+				if (IsSecretDelimiter(ch)) break;
+				valueEnd++;
 			}
-			if (IsSecretDelimiter(ch)) break;
-			valueEnd++;
 		}
 
 		if (valueEnd > valueStart)
@@ -1226,103 +1363,14 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 
 							if (!hadPostSchemeQuote && scheme != "basic" && scheme != "negotiate" && scheme != "ntlm")
 							{
-								int probeEnd = valueStart;
-								while (probeEnd < len)
+								int parsedStart = valueStart;
+								string parsedQuote = valQuote;
+								int parsedEnd = -1;
+								if (TryParseQuotedParam(text, valueStart, valQuote, keyQuote, mask, parsedStart, parsedQuote, parsedEnd))
 								{
-									string ch = text.substr(probeEnd, 1);
-									if (IsSecretDelimiter(ch)) break;
-									probeEnd++;
-								}
-
-								if (probeEnd - 1 > valueStart &&
-									text.substr(probeEnd - 1, 1) == "=" &&
-									text.substr(valueStart, probeEnd - 1 - valueStart).find("=") < 0)
-								{
-									string innerQuote = "";
-									if (probeEnd + 1 < len && (text.substr(probeEnd, 2) == "\\\"" || text.substr(probeEnd, 2) == "\\'"))
-									{
-										innerQuote = text.substr(probeEnd, 2);
-									}
-									else if (probeEnd < len && (text.substr(probeEnd, 1) == "\"" || text.substr(probeEnd, 1) == "'"))
-									{
-										innerQuote = text.substr(probeEnd, 1);
-									}
-
-									if (!innerQuote.empty() && innerQuote != valQuote && (!valQuote.empty() || innerQuote != keyQuote))
-									{
-										int candidateStart = probeEnd + innerQuote.length();
-										int candidateEnd = candidateStart;
-										if (candidateStart + mask.length() <= len && text.substr(candidateStart, mask.length()) == mask)
-										{
-											candidateEnd = candidateStart + mask.length();
-										}
-										else
-										{
-											while (candidateEnd < len)
-											{
-												string ch = text.substr(candidateEnd, 1);
-												if (ch == "\r" || ch == "\n") break;
-												if (innerQuote == "\"" || innerQuote == "'")
-												{
-													if (ch == "\\" && candidateEnd + 1 < len)
-													{
-														string nextCh = text.substr(candidateEnd + 1, 1);
-														if (nextCh == "\"" || nextCh == "'" || nextCh == "\\")
-														{
-															candidateEnd += 2;
-															continue;
-														}
-													}
-													if (ch == innerQuote) break;
-												}
-												else
-												{
-													if (ch == "\\")
-													{
-														int bsCount = 0;
-														while (candidateEnd + bsCount < len && text.substr(candidateEnd + bsCount, 1) == "\\")
-														{
-															bsCount++;
-														}
-														int afterBs = candidateEnd + bsCount;
-														if (afterBs < len && (text.substr(afterBs, 1) == "\"" || text.substr(afterBs, 1) == "'"))
-														{
-															if (text.substr(candidateEnd, bsCount + 1) == innerQuote) break;
-															if (bsCount >= 3 && bsCount % 2 == 1)
-															{
-																candidateEnd += bsCount + 1;
-																continue;
-															}
-															if (bsCount >= 2 && bsCount % 2 == 0)
-															{
-																candidateEnd += bsCount;
-																continue;
-															}
-														}
-														else if (bsCount >= 2 && bsCount % 2 == 0)
-														{
-															candidateEnd += bsCount;
-															continue;
-														}
-													}
-													if ((valQuote == "\"" || valQuote == "'") && ch == valQuote) break;
-												}
-												candidateEnd++;
-											}
-										}
-										if (candidateEnd + innerQuote.length() <= len &&
-											text.substr(candidateEnd, innerQuote.length()) == innerQuote)
-										{
-											valueStart = candidateStart;
-											valQuote = innerQuote;
-											forcedValueEnd = candidateEnd;
-										}
-										else if (candidateEnd > candidateStart)
-										{
-											valueStart = candidateStart;
-											valQuote = innerQuote;
-										}
-									}
+									valueStart = parsedStart;
+									valQuote = parsedQuote;
+									forcedValueEnd = parsedEnd;
 								}
 							}
 						}
