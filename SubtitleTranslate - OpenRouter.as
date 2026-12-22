@@ -933,7 +933,7 @@ bool TryParseQuotedParam(string text, int valueStart, string valQuote, string ke
 		forcedValueEnd = candidateEnd;
 		return true;
 	}
-	if (candidateEnd > candidateStart)
+	if (candidateEnd > candidateStart && !IsSecretDelimiter(text.substr(candidateStart, 1)))
 	{
 		newValueStart = candidateStart;
 		newValQuote = innerQuote;
@@ -953,11 +953,43 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 	int pos = 0;
 	int len = text.length();
 	int prefixLen = prefixLower.length();
+	string lineQuote = "";
+	int quoteScanPos = 0;
 
 	while (pos < len)
 	{
 		int idx = lower.find(prefixLower, pos);
 		if (idx < 0) break;
+
+		while (quoteScanPos < idx)
+		{
+			string qch = text.substr(quoteScanPos, 1);
+			if (qch == "\r" || qch == "\n")
+			{
+				lineQuote = "";
+				quoteScanPos++;
+				continue;
+			}
+			if (lineQuote.empty())
+			{
+				if (qch == "\"") lineQuote = "\"";
+				else if (qch == "'" && (quoteScanPos == 0 || !IsAsciiAlphaNum(lower.substr(quoteScanPos - 1, 1)))) lineQuote = "'";
+			}
+			else
+			{
+				if (qch == "\\" && quoteScanPos + 1 < idx)
+				{
+					string nextQ = text.substr(quoteScanPos + 1, 1);
+					if (nextQ != "\r" && nextQ != "\n")
+					{
+						quoteScanPos += 2;
+						continue;
+					}
+				}
+				if (qch == lineQuote) lineQuote = "";
+			}
+			quoteScanPos++;
+		}
 
 		if (requireBoundary && idx > 0 && idx != outPos && !IsRedactionBoundary(text.substr(idx - 1, 1)))
 		{
@@ -986,10 +1018,10 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 					bool isNameChar = (paramProbe - valueStart <= 32);
 					for (int qi = valueStart; qi < paramProbe && isNameChar; qi++)
 					{
-						string qch = text.substr(qi, 1);
+						string qch = lower.substr(qi, 1);
 						if (!IsAsciiAlphaNum(qch) && qch != "_" && qch != "-" && qch != ".") isNameChar = false;
 					}
-					if (isNameChar && afterEq != "=")
+					if (isNameChar && !IsSecretDelimiter(afterEq) && afterEq != "=")
 					{
 						paramEqPos = paramProbe;
 					}
@@ -1101,7 +1133,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			int parsedStart = valueStart;
 			string parsedQuote = valQuote;
 			int parsedEnd = -1;
-			if (TryParseQuotedParam(text, valueStart, valQuote, "", mask, parsedStart, parsedQuote, parsedEnd))
+			if (TryParseQuotedParam(text, valueStart, lineQuote, "", mask, parsedStart, parsedQuote, parsedEnd))
 			{
 				valueStart = parsedStart;
 				valQuote = parsedQuote;
@@ -1136,6 +1168,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 							continue;
 						}
 					}
+					if (!lineQuote.empty() && lineQuote != valQuote && ch == lineQuote) break;
 					if (ch == "\r" || ch == "\n" || ch == valQuote) break;
 					valueEnd++;
 					continue;
@@ -1171,6 +1204,10 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 						}
 						break;
 					}
+					if (ch == "\r" || ch == "\n") break;
+					if ((valQuote == "\\\"" && ch == "\"") || (valQuote == "\\'" && ch == "'")) break;
+					valueEnd++;
+					continue;
 				}
 				if (IsSecretDelimiter(ch)) break;
 				valueEnd++;
@@ -1301,6 +1338,8 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 
 		bool isMultiParamScheme = redactFullHeaderValue;
 		bool allowMultiParamSemicolon = redactFullHeaderValue;
+		bool hadPostSchemeQuote = false;
+		string outerValQuote = valQuote;
 		int forcedValueEnd = -1;
 		if (preserveAuthScheme)
 		{
@@ -1335,7 +1374,6 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 						}
 						else
 						{
-							bool hadPostSchemeQuote = false;
 							if (valueStart + 1 < len && (text.substr(valueStart, 2) == "\\\"" || text.substr(valueStart, 2) == "\\'"))
 							{
 								hadPostSchemeQuote = true;
@@ -1368,6 +1406,7 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 								int parsedEnd = -1;
 								if (TryParseQuotedParam(text, valueStart, valQuote, keyQuote, mask, parsedStart, parsedQuote, parsedEnd))
 								{
+									hadPostSchemeQuote = true;
 									valueStart = parsedStart;
 									valQuote = parsedQuote;
 									forcedValueEnd = parsedEnd;
@@ -1462,6 +1501,12 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 				string ch = text.substr(valueEnd, 1);
 				if (valQuote == "\"" || valQuote == "'")
 				{
+					if (hadPostSchemeQuote && !outerValQuote.empty() && outerValQuote != valQuote &&
+						valueEnd + outerValQuote.length() <= len &&
+						text.substr(valueEnd, outerValQuote.length()) == outerValQuote)
+					{
+						break;
+					}
 					if (ch == "\\" && valueEnd + 1 < len)
 					{
 						string nextCh = text.substr(valueEnd + 1, 1);
@@ -1470,6 +1515,12 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 							valueEnd += 2;
 							continue;
 						}
+					}
+					if (hadPostSchemeQuote)
+					{
+						if (ch == "\r" || ch == "\n" || ch == valQuote) break;
+						valueEnd++;
+						continue;
 					}
 				}
 				else if (valQuote == "\\\"" || valQuote == "\\'")
@@ -1502,6 +1553,13 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 							continue;
 						}
 						break;
+					}
+					if (hadPostSchemeQuote)
+					{
+						if (ch == "\r" || ch == "\n") break;
+						if ((valQuote == "\\\"" && ch == "\"") || (valQuote == "\\'" && ch == "'")) break;
+						valueEnd++;
+						continue;
 					}
 				}
 				if (IsSecretDelimiter(ch)) break;
@@ -1654,19 +1712,21 @@ string RedactSecrets(string message)
 	message = RedactKeyValue(message, "proxy-authorization", ":", false, true);
 	message = RedactKeyValue(message, "cookie", ":", false, false, true);
 	message = RedactKeyValue(message, "set-cookie", ":", false, false, true);
-	message = RedactKeyValue(message, "x-api-key", ":", false, false);
-	message = RedactKeyValue(message, "api-key", ":", false, false);
-	message = RedactKeyValue(message, "api_key", ":", false, false);
-	message = RedactKeyValue(message, "apikey", ":", false, false);
-	message = RedactKeyValue(message, "x-auth-token", ":", false, false);
-	message = RedactKeyValue(message, "access_token", ":", false, false);
-	message = RedactKeyValue(message, "auth_token", ":", false, false);
-	message = RedactKeyValue(message, "refresh_token", ":", false, false);
-	message = RedactKeyValue(message, "client_secret", ":", false, false);
-	message = RedactKeyValue(message, "token", ":", true, false);
-	message = RedactKeyValue(message, "secret", ":", true, false);
-	message = RedactKeyValue(message, "password", ":", true, false);
-	message = RedactKeyValue(message, "passwd", ":", true, false);
+	message = RedactKeyValue(message, "x-api-key", ":", false, true);
+	message = RedactKeyValue(message, "api-key", ":", false, true);
+	message = RedactKeyValue(message, "api_key", ":", false, true);
+	message = RedactKeyValue(message, "apikey", ":", false, true);
+	message = RedactKeyValue(message, "x-auth-token", ":", false, true);
+	message = RedactKeyValue(message, "access_token", ":", false, true);
+	message = RedactKeyValue(message, "auth_token", ":", false, true);
+	message = RedactKeyValue(message, "refresh_token", ":", false, true);
+	message = RedactKeyValue(message, "client_secret", ":", false, true);
+	message = RedactKeyValue(message, "token", ":", true, true);
+	message = RedactKeyValue(message, "secret", ":", true, true);
+	message = RedactKeyValue(message, "password", ":", true, true);
+	message = RedactKeyValue(message, "passwd", ":", true, true);
+	message = RedactAfterPrefix(message, "bearer ", true, false);
+	message = RedactAfterPrefix(message, "bearer\t", true, false);
 	message = RedactKeyValue(message, "x-api-key", "=", false, false);
 	message = RedactKeyValue(message, "x-auth-token", "=", false, false);
 	message = RedactKeyValue(message, "api_key", "=", false, false);
@@ -1681,8 +1741,6 @@ string RedactSecrets(string message)
 	message = RedactKeyValue(message, "secret", "=", false, false);
 	message = RedactKeyValue(message, "password", "=", false, false);
 	message = RedactKeyValue(message, "passwd", "=", false, false);
-	message = RedactAfterPrefix(message, "bearer ", true, false);
-	message = RedactAfterPrefix(message, "bearer\t", true, false);
 	return message;
 }
 
