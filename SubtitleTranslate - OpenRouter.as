@@ -750,6 +750,11 @@ bool IsAuthScheme(string tokenLower)
 	return tokenLower == "bearer" || tokenLower == "basic" || tokenLower == "token" || tokenLower == "apikey" || tokenLower == "api-key" || tokenLower == "digest" || tokenLower == "aws4-hmac-sha256" || tokenLower == "hmac" || tokenLower == "negotiate" || tokenLower == "ntlm" || tokenLower == "oauth";
 }
 
+bool IsBearerParamName(string nameLower)
+{
+	return nameLower == "token" || nameLower == "jwt" || nameLower == "access_token" || nameLower == "refresh_token" || nameLower == "id_token" || nameLower == "auth_token" || nameLower == "api_key" || nameLower == "apikey" || nameLower == "api-key" || nameLower == "password" || nameLower == "passwd" || nameLower == "secret" || nameLower == "client_secret" || nameLower == "session" || nameLower == "oauth_token" || nameLower == "oauth_signature" || nameLower == "sid";
+}
+
 string ReplaceAllCaseInsensitive(string text, string needle, string replacement)
 {
 	if (text.empty() || needle.empty()) return text;
@@ -863,6 +868,9 @@ bool TryParseQuotedParam(string text, int valueStart, string valQuote, string ke
 		return false;
 	}
 
+	string paramKeyLower = ToAsciiLower(text.substr(valueStart, probeEnd - 1 - valueStart));
+	bool knownParamName = IsBearerParamName(paramKeyLower);
+
 	int candidateStart = probeEnd + innerQuote.length();
 	int candidateEnd = candidateStart;
 	if (candidateStart + mask.length() <= len && text.substr(candidateStart, mask.length()) == mask)
@@ -925,19 +933,46 @@ bool TryParseQuotedParam(string text, int valueStart, string valQuote, string ke
 		}
 	}
 
+	bool hasQuotedContent = false;
+	if (candidateStart + mask.length() <= len && text.substr(candidateStart, mask.length()) == mask)
+	{
+		hasQuotedContent = true;
+	}
+	else
+	{
+		for (int qi = candidateStart; qi < candidateEnd; qi++)
+		{
+			string qch = text.substr(qi, 1);
+			if (!IsSecretDelimiter(qch)) { hasQuotedContent = true; break; }
+		}
+	}
+	bool startsWithStructuralDelimiter = false;
+	if (candidateStart < len)
+	{
+		string firstQch = text.substr(candidateStart, 1);
+		startsWithStructuralDelimiter = (firstQch == "," || firstQch == ";" || firstQch == "}" || firstQch == "]" || firstQch == ">" || firstQch == ")");
+	}
+
 	if (candidateEnd + innerQuote.length() <= len &&
 		text.substr(candidateEnd, innerQuote.length()) == innerQuote)
 	{
-		newValueStart = candidateStart;
-		newValQuote = innerQuote;
-		forcedValueEnd = candidateEnd;
-		return true;
+		if (knownParamName || candidateEnd == candidateStart || hasQuotedContent)
+		{
+			newValueStart = candidateStart;
+			newValQuote = innerQuote;
+			forcedValueEnd = candidateEnd;
+			return true;
+		}
+		return false;
 	}
 	if (candidateEnd > candidateStart && !IsSecretDelimiter(text.substr(candidateStart, 1)))
 	{
-		newValueStart = candidateStart;
-		newValQuote = innerQuote;
-		return true;
+		if (knownParamName || (hasQuotedContent && !startsWithStructuralDelimiter))
+		{
+			newValueStart = candidateStart;
+			newValQuote = innerQuote;
+			return true;
+		}
 	}
 	return false;
 }
@@ -1021,7 +1056,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 						string qch = lower.substr(qi, 1);
 						if (!IsAsciiAlphaNum(qch) && qch != "_" && qch != "-" && qch != ".") isNameChar = false;
 					}
-					if (isNameChar && !IsSecretDelimiter(afterEq) && afterEq != "=")
+					if (isNameChar && !IsSecretDelimiter(afterEq) && afterEq != "=" && IsBearerParamName(ToAsciiLower(text.substr(valueStart, paramProbe - valueStart))))
 					{
 						paramEqPos = paramProbe;
 					}
@@ -1516,12 +1551,9 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 							continue;
 						}
 					}
-					if (hadPostSchemeQuote)
-					{
-						if (ch == "\r" || ch == "\n" || ch == valQuote) break;
-						valueEnd++;
-						continue;
-					}
+					if (ch == "\r" || ch == "\n" || ch == valQuote) break;
+					valueEnd++;
+					continue;
 				}
 				else if (valQuote == "\\\"" || valQuote == "\\'")
 				{
