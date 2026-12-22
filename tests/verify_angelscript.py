@@ -4079,6 +4079,197 @@ def run_part_b(suite: Suite, program: Program) -> None:
             out_r63,
         )
 
+    # R6.4 residual audit: quoted Bearer values with whitespace around '=' and
+    # Cookie/Set-Cookie header values containing '}', ']', or '>'.
+    r64_bearer_cases = [
+        (
+            "bare Bearer token comma value",
+            'Bearer token="my,secret"',
+            'Bearer token="[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer token semicolon value",
+            'Bearer token="my;secret"',
+            'Bearer token="[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer token space value",
+            'Bearer token="part1 part2"',
+            'Bearer token="[REDACTED]"',
+            ["part1", "part2"],
+        ),
+        (
+            "bare Bearer token comma-space value",
+            'Bearer token="part1, part2"',
+            'Bearer token="[REDACTED]"',
+            ["part1", "part2"],
+        ),
+        (
+            "bare Bearer token spaced equals",
+            'Bearer token = "my,secret"',
+            'Bearer token = "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer token space before equals",
+            'Bearer token ="my,secret"',
+            'Bearer token ="[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer token space after equals",
+            'Bearer token= "my,secret"',
+            'Bearer token= "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer token tabs around equals",
+            'Bearer token\t=\t"part1 part2"',
+            'Bearer token\t=\t"[REDACTED]"',
+            ["part1", "part2"],
+        ),
+        (
+            "Authorization Bearer token comma value",
+            'Authorization: Bearer token="my,secret"',
+            'Authorization: Bearer token="[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "Authorization Bearer token spaced equals",
+            'Authorization: Bearer token = "my,secret"',
+            'Authorization: Bearer token = "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "Authorization Bearer token space after equals",
+            'Authorization: Bearer token= "my,secret"',
+            'Authorization: Bearer token= "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "Authorization Bearer unknown param spaced equals",
+            'Authorization: Bearer credential = "my,secret"',
+            'Authorization: Bearer credential = "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer unknown param spaced equals",
+            'Bearer credential = "my,secret"',
+            'Bearer credential = "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "Authorization Token token spaced equals",
+            'Authorization: Token token = "my,secret"',
+            'Authorization: Token token = "[REDACTED]"',
+            ["my", "secret"],
+        ),
+    ]
+    for label, inp, expected, forbidden in r64_bearer_cases:
+        vm.reset()
+        out_r64 = vm.call_func("RedactSecrets", inp)
+        leaked_r64 = [s for s in forbidden if s in out_r64]
+        suite.check(
+            "R6.4-BearerQuoted",
+            f"R6.4 Bearer quoted value: {label}",
+            out_r64 == expected and len(leaked_r64) == 0,
+            f"expected={expected!r}, actual={out_r64!r}, leaked={leaked_r64}",
+        )
+        suite.eq(
+            "R6.4-BearerQuoted-Idempotency",
+            f"Idempotent: R6.4 '{label}'",
+            vm.call_func("RedactSecrets", out_r64),
+            out_r64,
+        )
+
+    r64_cookie_cases = [
+        (
+            "Cookie value with closing brace",
+            "Cookie: session=abc}def; other=1",
+            "Cookie: [REDACTED]",
+            ["abc", "def"],
+        ),
+        (
+            "Cookie value with closing bracket",
+            "Cookie: session=abc]def; Path=/",
+            "Cookie: [REDACTED]",
+            ["abc", "def"],
+        ),
+        (
+            "Cookie value with angle bracket",
+            "Cookie: session=abc>def; foo=bar",
+            "Cookie: [REDACTED]",
+            ["abc", "def"],
+        ),
+        (
+            "Set-Cookie value with closing brace",
+            "Set-Cookie: sid=abc}, x=y",
+            "Set-Cookie: [REDACTED]",
+            ["abc"],
+        ),
+        (
+            "Set-Cookie value with closing bracket",
+            "Set-Cookie: session=abc]def; Path=/; HttpOnly",
+            "Set-Cookie: [REDACTED]",
+            ["abc", "def"],
+        ),
+        (
+            "Set-Cookie value with quote after brace",
+            'Set-Cookie: sid=abc}"x"',
+            "Set-Cookie: [REDACTED]",
+            ["abc", "x"],
+        ),
+        (
+            "Cookie suffix delimiter in later cookie",
+            "Cookie: session=abc; other=def}ghi",
+            "Cookie: [REDACTED]",
+            ["def", "ghi"],
+        ),
+        (
+            "Cookie value preserves following line",
+            "Cookie: session=abc}def\nnext line",
+            "Cookie: [REDACTED]\nnext line",
+            ["abc", "def"],
+        ),
+        (
+            "Cookie plain value remains fully redacted",
+            "Cookie: session=secretcookie123",
+            "Cookie: [REDACTED]",
+            ["secretcookie123"],
+        ),
+    ]
+    for label, inp, expected, forbidden in r64_cookie_cases:
+        vm.reset()
+        out_r64_cookie = vm.call_func("RedactSecrets", inp)
+        leaked_r64_cookie = [s for s in forbidden if s in out_r64_cookie]
+        suite.check(
+            "R6.4-CookieDelimiters",
+            f"R6.4 Cookie delimiter: {label}",
+            out_r64_cookie == expected and len(leaked_r64_cookie) == 0,
+            f"expected={expected!r}, actual={out_r64_cookie!r}, leaked={leaked_r64_cookie}",
+        )
+        suite.eq(
+            "R6.4-CookieDelimiters-Idempotency",
+            f"Idempotent: R6.4 '{label}'",
+            vm.call_func("RedactSecrets", out_r64_cookie),
+            out_r64_cookie,
+        )
+
+    benign_r64_cases = [
+        'plain text with } ] > and "quoted" remains',
+        "The browser stored a cookie jar value",
+    ]
+    for benign in benign_r64_cases:
+        vm.reset()
+        suite.eq(
+            "R6.4-NonSecret",
+            f"R6.4 benign text unchanged: {benign!r}",
+            vm.call_func("RedactSecrets", benign),
+            benign,
+        )
+
     vm.reset()
     d2_empty_expected = 'Authorization: Bearer token=""'
     out_d2_empty = vm.call_func("RedactSecrets", d2_empty_expected)

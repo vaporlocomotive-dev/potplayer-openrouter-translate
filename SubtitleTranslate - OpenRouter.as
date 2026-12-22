@@ -838,29 +838,46 @@ bool TryParseQuotedParam(string text, int valueStart, string valQuote, string ke
 	forcedValueEnd = -1;
 
 	int len = text.length();
-	int probeEnd = valueStart;
-	while (probeEnd < len)
+	int nameEnd = valueStart;
+	while (nameEnd < len)
 	{
-		string ch = text.substr(probeEnd, 1);
-		if (IsSecretDelimiter(ch)) break;
-		probeEnd++;
+		string ch = text.substr(nameEnd, 1);
+		if (ch == "=" || IsSecretDelimiter(ch)) break;
+		nameEnd++;
 	}
-
-	if (probeEnd - 1 <= valueStart ||
-		text.substr(probeEnd - 1, 1) != "=" ||
-		text.substr(valueStart, probeEnd - 1 - valueStart).find("=") >= 0)
+	if (nameEnd <= valueStart)
 	{
 		return false;
 	}
 
-	string innerQuote = "";
-	if (probeEnd + 1 < len && (text.substr(probeEnd, 2) == "\\\"" || text.substr(probeEnd, 2) == "\\'"))
+	int eqPos = nameEnd;
+	while (eqPos < len)
 	{
-		innerQuote = text.substr(probeEnd, 2);
+		string ch = text.substr(eqPos, 1);
+		if (ch == " " || ch == "\t") eqPos++;
+		else break;
 	}
-	else if (probeEnd < len && (text.substr(probeEnd, 1) == "\"" || text.substr(probeEnd, 1) == "'"))
+	if (eqPos >= len || text.substr(eqPos, 1) != "=")
 	{
-		innerQuote = text.substr(probeEnd, 1);
+		return false;
+	}
+
+	int quotePos = eqPos + 1;
+	while (quotePos < len)
+	{
+		string ch = text.substr(quotePos, 1);
+		if (ch == " " || ch == "\t") quotePos++;
+		else break;
+	}
+
+	string innerQuote = "";
+	if (quotePos + 1 < len && (text.substr(quotePos, 2) == "\\\"" || text.substr(quotePos, 2) == "\\'"))
+	{
+		innerQuote = text.substr(quotePos, 2);
+	}
+	else if (quotePos < len && (text.substr(quotePos, 1) == "\"" || text.substr(quotePos, 1) == "'"))
+	{
+		innerQuote = text.substr(quotePos, 1);
 	}
 
 	if (innerQuote.empty() || innerQuote == valQuote || (valQuote.empty() && innerQuote == keyQuote))
@@ -868,10 +885,10 @@ bool TryParseQuotedParam(string text, int valueStart, string valQuote, string ke
 		return false;
 	}
 
-	string paramKeyLower = ToAsciiLower(text.substr(valueStart, probeEnd - 1 - valueStart));
+	string paramKeyLower = ToAsciiLower(text.substr(valueStart, nameEnd - valueStart));
 	bool knownParamName = IsBearerParamName(paramKeyLower);
 
-	int candidateStart = probeEnd + innerQuote.length();
+	int candidateStart = quotePos + innerQuote.length();
 	int candidateEnd = candidateStart;
 	if (candidateStart + mask.length() <= len && text.substr(candidateStart, mask.length()) == mask)
 	{
@@ -1050,16 +1067,39 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 				if (paramProbe > valueStart && paramProbe + 1 < len)
 				{
 					string afterEq = text.substr(paramProbe + 1, 1);
-					bool isNameChar = (paramProbe - valueStart <= 32);
-					for (int qi = valueStart; qi < paramProbe && isNameChar; qi++)
+					int nameEnd = paramProbe;
+					while (nameEnd > valueStart)
+					{
+						string tailChar = text.substr(nameEnd - 1, 1);
+						if (tailChar == " " || tailChar == "\t") nameEnd--;
+						else break;
+					}
+					bool isNameChar = (nameEnd > valueStart && nameEnd - valueStart <= 32);
+					for (int qi = valueStart; qi < nameEnd && isNameChar; qi++)
 					{
 						string qch = lower.substr(qi, 1);
 						if (!IsAsciiAlphaNum(qch) && qch != "_" && qch != "-" && qch != ".") isNameChar = false;
 					}
-					if (isNameChar && !IsSecretDelimiter(afterEq) && afterEq != "=" && IsBearerParamName(ToAsciiLower(text.substr(valueStart, paramProbe - valueStart))))
+					if (isNameChar && !IsSecretDelimiter(afterEq) && afterEq != "=" && IsBearerParamName(ToAsciiLower(text.substr(valueStart, nameEnd - valueStart))))
 					{
 						paramEqPos = paramProbe;
 					}
+				}
+				break;
+			}
+			if (pch == " " || pch == "\t")
+			{
+				int eqProbe = paramProbe;
+				while (eqProbe < len)
+				{
+					string ech = text.substr(eqProbe, 1);
+					if (ech == " " || ech == "\t") eqProbe++;
+					else break;
+				}
+				if (eqProbe < len && text.substr(eqProbe, 1) == "=")
+				{
+					paramProbe = eqProbe;
+					continue;
 				}
 				break;
 			}
@@ -1517,7 +1557,8 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 					break;
 				}
 
-				if (ch == "}" || ch == "]" || ch == ">" || (ch == ";" && !allowMultiParamSemicolon)) break;
+				if (!redactFullHeaderValue && (ch == "}" || ch == "]" || ch == ">")) break;
+				if (ch == ";" && !allowMultiParamSemicolon) break;
 
 				if (ch == "\"" || ch == "'")
 				{
