@@ -265,14 +265,91 @@ function Get-BestEffortCollisionPath {
 	}
 
 	$candidate = $Path.Trim()
-	$slashNormalized = $candidate.Replace('/', '\')
-	if ($slashNormalized.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase) -or
-		$slashNormalized.StartsWith('\\.\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+	$candidate = $candidate.Replace('/', '\')
+	if ($candidate -match '^(?:Microsoft\.PowerShell\.Core\\)?FileSystem::(.*)$') {
+		$candidate = $Matches[1]
+	}
+
+	while ($true) {
+		if ($candidate -match '^\\+[?.]\\') {
+			$prefixLen = $Matches[0].Length
+			$rest = $candidate.Substring($prefixLen)
+			if ($rest.StartsWith('UNC\', [System.StringComparison]::OrdinalIgnoreCase) -or
+				[string]::Equals($rest, 'UNC', [System.StringComparison]::OrdinalIgnoreCase)) {
+				return ""
+			}
+			$candidate = $rest
+			continue
+		}
+		break
+	}
+
+	if ($candidate -match '^[A-Za-z0-9_.\-\\]+::') {
 		return ""
 	}
-	elseif ($slashNormalized.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase) -or
-		$slashNormalized.StartsWith('\\.\', [System.StringComparison]::OrdinalIgnoreCase)) {
-		$candidate = $slashNormalized.Substring(4)
+
+	$hasPsDrivePrefix = $false
+	if ($candidate -match '^[A-Za-z]:') {
+		$hasPsDrivePrefix = $true
+		$adsIdx = $candidate.IndexOf(':', 2)
+		if ($adsIdx -ge 0) {
+			$candidate = $candidate.Substring(0, $adsIdx)
+		}
+	}
+	elseif ($candidate -match '^([A-Za-z0-9_.-]+):(.*)$') {
+		$driveName = $Matches[1]
+		$psDriveRest = $Matches[2]
+		$psDriveInfo = $null
+		try {
+			$psDriveInfo = $ExecutionContext.SessionState.Drive.Get($driveName)
+		}
+		catch {
+			$psDriveInfo = $null
+		}
+		if ($null -ne $psDriveInfo) {
+			if ($null -eq $psDriveInfo.Provider -or $psDriveInfo.Provider.Name -ne "FileSystem") {
+				return ""
+			}
+			$hasPsDrivePrefix = $true
+			$adsIdx = $psDriveRest.IndexOf(':')
+			if ($adsIdx -ge 0) {
+				$psDriveRest = $psDriveRest.Substring(0, $adsIdx)
+			}
+			$resolvedDrivePath = ""
+			if (-not [string]::IsNullOrWhiteSpace($psDriveInfo.Root)) {
+				$restForRoot = $psDriveRest.TrimStart('\', '/')
+				try {
+					if ([string]::IsNullOrEmpty($restForRoot)) {
+						$resolvedDrivePath = [System.IO.Path]::GetFullPath($psDriveInfo.Root)
+					}
+					else {
+						$resolvedDrivePath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($psDriveInfo.Root, $restForRoot))
+					}
+				}
+				catch {
+					$resolvedDrivePath = ""
+				}
+			}
+			if (-not [string]::IsNullOrWhiteSpace($resolvedDrivePath)) {
+				$candidate = $resolvedDrivePath
+				$hasPsDrivePrefix = $false
+			}
+			else {
+				$candidate = $driveName + ":" + $psDriveRest
+			}
+		}
+		else {
+			$adsIdx = $candidate.IndexOf(':')
+			if ($adsIdx -ge 0) {
+				$candidate = $candidate.Substring(0, $adsIdx)
+			}
+		}
+	}
+	else {
+		$adsIdx = $candidate.IndexOf(':')
+		if ($adsIdx -ge 0) {
+			$candidate = $candidate.Substring(0, $adsIdx)
+		}
 	}
 
 	$candidate = Remove-TrailingDirectorySeparators -Path $candidate
@@ -280,7 +357,34 @@ function Get-BestEffortCollisionPath {
 		return ""
 	}
 
-	if ($candidate.StartsWith("\\") -or $candidate.StartsWith("//")) {
+	if ($candidate.StartsWith("\\")) {
+		return ""
+	}
+
+	$parts = $candidate.Split('\')
+	for ($i = 0; $i -lt $parts.Length; $i++) {
+		$part = $parts[$i]
+		if ([string]::IsNullOrEmpty($part) -or $part -eq "." -or $part -eq "..") {
+			continue
+		}
+		if ($i -eq 0 -and $hasPsDrivePrefix -and $part -match '^([A-Za-z0-9_.-]+:)(.*)$') {
+			$drivePrefix = $Matches[1]
+			$rest = $Matches[2]
+			if (-not [string]::IsNullOrEmpty($rest) -and $rest -ne "." -and $rest -ne "..") {
+				$cleanedRest = $rest.TrimEnd('.', ' ')
+				if (-not [string]::IsNullOrEmpty($cleanedRest)) {
+					$parts[$i] = $drivePrefix + $cleanedRest
+				}
+			}
+			continue
+		}
+		$cleaned = $part.TrimEnd('.', ' ')
+		if (-not [string]::IsNullOrEmpty($cleaned)) {
+			$parts[$i] = $cleaned
+		}
+	}
+	$candidate = Remove-TrailingDirectorySeparators -Path ($parts -join '\')
+	if ([string]::IsNullOrWhiteSpace($candidate) -or $candidate.StartsWith("\\")) {
 		return ""
 	}
 
@@ -332,19 +436,19 @@ function Get-BestEffortCollisionPath {
 		if ($fallback -match '^(?:Microsoft\.PowerShell\.Core\\)?FileSystem::(.*)$') {
 			$fallback = $Matches[1]
 		}
-		elseif ($fallback -match '^[A-Za-z0-9_.\\]+::') {
+		elseif ($fallback -match '^[A-Za-z0-9_.\-\\]+::') {
 			return ""
 		}
-
 		$fallback = $fallback.Replace('/', '\')
 		while ($true) {
-			if ($fallback.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase) -or
-				$fallback.StartsWith('\\.\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
-				return ""
-			}
-			if ($fallback.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase) -or
-				$fallback.StartsWith('\\.\', [System.StringComparison]::OrdinalIgnoreCase)) {
-				$fallback = $fallback.Substring(4)
+			if ($fallback -match '^\\+[?.]\\') {
+				$prefixLen = $Matches[0].Length
+				$rest = $fallback.Substring($prefixLen)
+				if ($rest.StartsWith('UNC\', [System.StringComparison]::OrdinalIgnoreCase) -or
+					[string]::Equals($rest, 'UNC', [System.StringComparison]::OrdinalIgnoreCase)) {
+					return ""
+				}
+				$fallback = $rest
 				continue
 			}
 			break
@@ -483,6 +587,7 @@ try {
 	$DestinationPath = $resolvedDestinationPath
 
 	Assert-NoReparsePoint -Path $SourcePath -Name "SourcePath"
+	Assert-NoFileAncestor -Path $DestinationPath -Name "DestinationPath"
 	Assert-NoReparsePoint -Path $DestinationPath -Name "DestinationPath"
 
 	if (Test-Path -LiteralPath $DestinationPath -PathType Container) {

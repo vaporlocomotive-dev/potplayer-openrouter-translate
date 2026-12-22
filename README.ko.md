@@ -118,11 +118,12 @@ int MaxCacheItems = 256;
 설정 메모:
 
 - 로그인 창의 모델 칸과 `DefaultModel`을 모두 비우면 OpenRouter 계정 기본 모델을 사용합니다.
-- `ProtectSubtitleMarkup`은 HTML 태그(`<i>`, `</font>`), ASS/SSA 제어 블록(`{\an8}`), ASS 인라인 이스케이프(`\N`은 Windows/UNC 경로 제외 — 단, 자막에 ASS/SSA 제어 블록이 있는 경우 포함 — 항상 보호, `\n`과 `\h`는 ASS/SSA 제어 블록(`{\...}`)이 포함된 자막에서 보호)를 한 자막당 최대 128개까지 번역 전에 보호하고 나중에 복원합니다. 한도를 넘으면 뒤쪽 마크업을 보호 없이 보내지 않고 요청을 중단합니다.
+- `ProtectSubtitleMarkup`은 HTML 태그(`<i>`, `</font>`), ASS/SSA 제어 블록(`{\an8}`), ASS 인라인 이스케이프(`\N`은 Windows/UNC 경로 제외 — 단, 자막에 ASS/SSA 제어 블록이 있는 경우 포함 — 항상 보호, `\n`과 `\h`는 ASS/SSA 제어 블록(`{\...}`)이 포함된 자막에서 보호)를 한 자막당 최대 128개까지 번역 전에 보호하고 나중에 복원합니다. 한도를 넘으면 뒤쪽 마크업을 보호 없이 보내지 않고 요청을 중단합니다. 올바르게 짝이 맞는 중첩 `<think>` / `<thought>` 추론 블록은 제거하고 닫히지 않았거나 불일치하는 추론 태그는 거부하며, Markdown 코드 펜스 정리는 일반 텍스트·자막·언어 태그가 붙은 경우에만 벗겨냅니다.
 - `RequestTopP`는 `(0, 1]` 범위의 유효한 값이면 `top_p`로 전송되고, 비워 두면 `top_p`를 생략하며, 비어 있지 않은 잘못된 값이나 범위 밖의 값(예: `"0"`)이면 기본값 `0.9`로 대체됩니다.
 - `EnableQualityRetry`는 출력 형식이 손상된 경우 최대 `MaxQualityRetries`번 추가 과금 가능한 요청을 보낼 수 있습니다(기본 1번, 최대 `5`회로 제한).
 - `EnableSubtitleCache`는 모델·개인정보 설정·언어·자막 원문이 같으면 로그아웃 또는 확장 재로드 전까지 기존 결과를 사용합니다(`MaxCacheItems`는 `0`–`4096` 범위로 제한).
-- `DebugMode`는 문제를 찾을 때만 켜세요. OpenRouter 오류가 자막으로 표시될 수 있으며, 활성 API 키·`sk-or-...` 키·`Authorization` / `Proxy-Authorization` / `Bearer` 인증 정보·URL 사용자 정보·비밀 쿼리/헤더 값은 `[REDACTED]`로 가립니다.
+- `DebugMode`는 문제를 찾을 때만 켜세요. OpenRouter 오류가 자막으로 표시될 수 있으며(최대 `512` UTF-8 바이트), 활성 API 키(JSON 이스케이프 형태 포함)·접두사 토큰(`sk-or-`, `sk-proj-`, `sk-ant-`, `sk-svcacct-`, `gsk_`, `hf_`, `xai-`, `ghp_`, `gho_`, `github_pat_` 및 접미사가 16자 이상인 일반 `sk-` 토큰)·`Authorization` / `Proxy-Authorization` / `Cookie` / `Set-Cookie` / `Bearer` 인증 정보·URL 사용자 정보·비밀 쿼리/헤더/JSON 필드는 `[REDACTED]`로 가립니다.
+- `1 MB`를 초과하는 HTTP 응답 본문은 파싱 전에 거부됩니다.
 - 모델 응답이 느리다면 `RequestTimeoutMs`를 늘려 보세요(양수일 때 `1000`–`300000` ms 범위로 제한).
 - `OpenRouterEndpoint`는 공식 HTTPS URL로 유지하세요. 기본값(`AllowCustomEndpointHost = false`)에서는 자격 증명·쿼리 문자열·프래그먼트가 없는 `https://openrouter.ai`(및 `*.openrouter.ai`) 엔드포인트만 허용합니다. 신뢰할 수 있는 HTTPS 프록시를 직접 사용하는 경우에만 `AllowCustomEndpointHost = true`로 바꾸세요.
 

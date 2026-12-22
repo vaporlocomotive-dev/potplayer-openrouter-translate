@@ -253,6 +253,35 @@ try {
 			throw "Release archive verification failed: unexpected file list."
 		}
 	}
+	$sha256 = [System.Security.Cryptography.SHA256]::Create()
+	try {
+		foreach ($entry in $archive.Entries) {
+			$sourceFile = $null
+			foreach ($file in $files) {
+				if ([System.IO.Path]::GetFileName($file) -ceq $entry.FullName) {
+					$sourceFile = $file
+					break
+				}
+			}
+			if ($null -eq $sourceFile) {
+				throw "Release archive verification failed: no source file for entry '$($entry.FullName)'."
+			}
+			$expectedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceFile).Hash
+			$stream = $entry.Open()
+			try {
+				$entryHash = [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "")
+			}
+			finally {
+				$stream.Dispose()
+			}
+			if ($entryHash -ine $expectedHash) {
+				throw "Release archive verification failed: SHA-256 mismatch for '$($entry.FullName)'."
+			}
+		}
+	}
+	finally {
+		$sha256.Dispose()
+	}
 	$archive.Dispose()
 	$archive = $null
 

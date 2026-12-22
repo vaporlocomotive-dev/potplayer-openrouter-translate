@@ -33,6 +33,8 @@ jobs:
           python-version: '3.12'
 
       - name: Run AngelScript verification suite
+        env:
+          PYTHONUTF8: "1"
         run: |
           python -B tests/verify_angelscript.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -46,6 +48,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $smokeDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'release-smoke'
+          if (Test-Path -LiteralPath $smokeDir) {
+            Remove-Item -LiteralPath $smokeDir -Recurse -Force
+          }
           powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File build_release.ps1 -OutputDir $smokeDir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -56,33 +61,53 @@ jobs:
 
           Add-Type -AssemblyName System.IO.Compression
           Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $sha256 = [System.Security.Cryptography.SHA256]::Create()
           $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
           try {
             [string[]]$actual = @($archive.Entries | ForEach-Object { $_.FullName })
+
+            [string[]]$expected = @(
+              'LICENSE',
+              'README.ko.md',
+              'README.md',
+              'SubtitleTranslate - OpenRouter.as',
+              'build_release.ps1',
+              'install_openrouter_translator.ps1'
+            )
+
+            [System.Array]::Sort($actual, [System.StringComparer]::Ordinal)
+            [System.Array]::Sort($expected, [System.StringComparer]::Ordinal)
+
+            if ($actual.Length -ne $expected.Length) {
+              throw "Unexpected release archive entry count ($($actual.Length)): $($actual -join ', ')"
+            }
+            for ($i = 0; $i -lt $expected.Length; $i++) {
+              if ($actual[$i] -cne $expected[$i]) {
+                throw "Unexpected release archive entries: $($actual -join ', ')"
+              }
+            }
+
+            foreach ($entry in $archive.Entries) {
+              $sourceFile = Join-Path -Path (Get-Location).ProviderPath -ChildPath $entry.FullName
+              if (-not (Test-Path -LiteralPath $sourceFile -PathType Leaf)) {
+                throw "Missing repository source file for archive entry '$($entry.FullName)': $sourceFile"
+              }
+              $expectedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceFile).Hash
+              $stream = $entry.Open()
+              try {
+                $entryHash = [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+              }
+              finally {
+                $stream.Dispose()
+              }
+              if ($entryHash -ine $expectedHash) {
+                throw "Release ZIP entry SHA-256 mismatch for '$($entry.FullName)': expected $expectedHash, got $entryHash"
+              }
+            }
           }
           finally {
             $archive.Dispose()
-          }
-
-          [string[]]$expected = @(
-            'LICENSE',
-            'README.ko.md',
-            'README.md',
-            'SubtitleTranslate - OpenRouter.as',
-            'build_release.ps1',
-            'install_openrouter_translator.ps1'
-          )
-
-          [System.Array]::Sort($actual, [System.StringComparer]::Ordinal)
-          [System.Array]::Sort($expected, [System.StringComparer]::Ordinal)
-
-          if ($actual.Length -ne $expected.Length) {
-            throw "Unexpected release archive entry count ($($actual.Length)): $($actual -join ', ')"
-          }
-          for ($i = 0; $i -lt $expected.Length; $i++) {
-            if ($actual[$i] -cne $expected[$i]) {
-              throw "Unexpected release archive entries: $($actual -join ', ')"
-            }
+            $sha256.Dispose()
           }
 
           $leftovers = @(Get-ChildItem -LiteralPath $smokeDir -Force | Where-Object { $_.Name -ne 'potplayer-openrouter-translate.zip' })
@@ -90,4 +115,4 @@ jobs:
             throw "Unexpected leftover files in smoke output dir: $($leftovers.Name -join ', ')"
           }
 
-          Write-Output "Release ZIP smoke test passed (6 exact entries, 0 leftovers)."
+          Write-Output "Release ZIP smoke test passed (6 exact entries, SHA-256 verified, 0 leftovers)."
