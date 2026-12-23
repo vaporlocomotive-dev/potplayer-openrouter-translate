@@ -289,16 +289,10 @@ function Get-BestEffortCollisionPath {
 	}
 
 	$hasPsDrivePrefix = $false
-	if ($candidate -match '^[A-Za-z]:') {
-		$hasPsDrivePrefix = $true
-		$adsIdx = $candidate.IndexOf(':', 2)
-		if ($adsIdx -ge 0) {
-			$candidate = $candidate.Substring(0, $adsIdx)
-		}
-	}
-	elseif ($candidate -match '^([A-Za-z0-9_.-]+):(.*)$') {
+	if ($candidate -match '^([A-Za-z0-9_.-]+):(.*)$') {
 		$driveName = $Matches[1]
 		$psDriveRest = $Matches[2]
+		$isSingleLetterDrive = ($driveName.Length -eq 1 -and $driveName -match '^[A-Za-z]$')
 		$psDriveInfo = $null
 		try {
 			$psDriveInfo = $ExecutionContext.SessionState.Drive.Get($driveName)
@@ -306,7 +300,23 @@ function Get-BestEffortCollisionPath {
 		catch {
 			$psDriveInfo = $null
 		}
-		if ($null -ne $psDriveInfo) {
+		$isRealOsDrive = $isSingleLetterDrive -and (
+			$null -eq $psDriveInfo -or
+			(
+				$null -ne $psDriveInfo.Provider -and
+				$psDriveInfo.Provider.Name -eq "FileSystem" -and
+				-not [string]::IsNullOrWhiteSpace($psDriveInfo.Root) -and
+				[string]::Equals($psDriveInfo.Root.TrimEnd('\', '/'), ($driveName + ':'), [System.StringComparison]::OrdinalIgnoreCase)
+			)
+		)
+		if ($isRealOsDrive) {
+			$hasPsDrivePrefix = $true
+			$adsIdx = $candidate.IndexOf(':', 2)
+			if ($adsIdx -ge 0) {
+				$candidate = $candidate.Substring(0, $adsIdx)
+			}
+		}
+		elseif ($null -ne $psDriveInfo) {
 			if ($null -eq $psDriveInfo.Provider -or $psDriveInfo.Provider.Name -ne "FileSystem") {
 				return ""
 			}

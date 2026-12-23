@@ -1241,6 +1241,56 @@ try {
 	$r9ColPlainOk = ($r9ColPlain.ExitCode -ne 0) -and ($r9ColPlainText -match "LogPathmustnotpointtothesourceordestinationfile") -and $r9ColPlainIntact -and (-not (Test-Path -LiteralPath $r9OutDest -PathType Leaf))
 	Add-Result "R9-PSDrive" "Drive-relative TestDrv:install.log under TestDrv:\sub rejects collision with sub\install.log without overwriting sentinel" $r9ColPlainOk ("exit=$($r9ColPlain.ExitCode), intact=$r9ColPlainIntact, out=$($r9ColPlain.Combined)")
 
+	# Custom single-letter FileSystem PSDrive collision check (isolated per invocation, guarded by finally cleanup)
+	$r9UsedDrives = @(Get-PSDrive | ForEach-Object { $_.Name.ToUpperInvariant() })
+	$r9SingleLetter = $null
+	foreach ($candChar in [char[]]([int][char]'Z'..[int][char]'G')) {
+		$cand = [string]$candChar
+		if ($r9UsedDrives -notcontains $cand) {
+			$r9SingleLetter = $cand
+			break
+		}
+	}
+	$r9SingleLetterFound = -not [string]::IsNullOrEmpty($r9SingleLetter)
+	Add-Result "R9-PSDrive" "Found free single-letter drive name in Z..G for custom FileSystem PSDrive test" $r9SingleLetterFound ("letter=$r9SingleLetter, used=$($r9UsedDrives -join ',')")
+	if ($r9SingleLetterFound) {
+		$r9SingleRoot = New-D1Dest
+		$r9SingleSub = Join-Path -Path $r9SingleRoot -ChildPath "sub"
+		[System.IO.Directory]::CreateDirectory($r9SingleSub) | Out-Null
+		$r9SingleSentinel = "R9_SINGLE_LETTER_PSDRIVE_SENTINEL"
+		$r9SingleLogFile = Join-Path -Path $r9SingleSub -ChildPath "install.log"
+		[System.IO.File]::WriteAllText($r9SingleLogFile, $r9SingleSentinel, [System.Text.UTF8Encoding]::new($false))
+		$r9SingleOutDest = Join-Path -Path $r9SingleSub -ChildPath "out.as"
+		$r9SingleRootLiteral = $r9SingleRoot.Replace("'", "''")
+		$r9SinglePrelude = "New-PSDrive -Name $r9SingleLetter -PSProvider FileSystem -Root '$r9SingleRootLiteral' -Scope Global | Out-Null; Set-Location -LiteralPath '${r9SingleLetter}:\sub'"
+		try {
+			$r9SingleAds = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+				SourcePath      = "${r9SingleLetter}:install.log:ads"
+				DestinationPath = $r9SingleOutDest
+				LogPath         = $r9SingleLogFile
+			} -Prelude $r9SinglePrelude
+			$r9SingleAdsText = ConvertTo-PlainResultText -Text $r9SingleAds.Combined
+			$r9SingleAdsIntact = ([System.IO.File]::ReadAllText($r9SingleLogFile) -eq $r9SingleSentinel)
+			$r9SingleAdsOk = ($r9SingleAds.ExitCode -ne 0) -and ($r9SingleAdsText -match "LogPathmustnotpointtothesourceordestinationfile") -and $r9SingleAdsIntact -and (-not (Test-Path -LiteralPath $r9SingleOutDest -PathType Leaf))
+			Add-Result "R9-PSDrive" "Custom single-letter ${r9SingleLetter}:install.log:ads under ${r9SingleLetter}:\sub rejects collision with sub\install.log without overwriting sentinel" $r9SingleAdsOk ("exit=$($r9SingleAds.ExitCode), intact=$r9SingleAdsIntact, out=$($r9SingleAds.Combined)")
+
+			$r9SinglePlain = Invoke-ScriptIsolated -ScriptPath $InstallScript -Params @{
+				SourcePath      = "${r9SingleLetter}:install.log"
+				DestinationPath = $r9SingleOutDest
+				LogPath         = $r9SingleLogFile
+			} -Prelude $r9SinglePrelude
+			$r9SinglePlainText = ConvertTo-PlainResultText -Text $r9SinglePlain.Combined
+			$r9SinglePlainIntact = ([System.IO.File]::ReadAllText($r9SingleLogFile) -eq $r9SingleSentinel)
+			$r9SinglePlainOk = ($r9SinglePlain.ExitCode -ne 0) -and ($r9SinglePlainText -match "LogPathmustnotpointtothesourceordestinationfile") -and $r9SinglePlainIntact -and (-not (Test-Path -LiteralPath $r9SingleOutDest -PathType Leaf))
+			Add-Result "R9-PSDrive" "Custom single-letter ${r9SingleLetter}:install.log under ${r9SingleLetter}:\sub rejects collision with sub\install.log without overwriting sentinel" $r9SinglePlainOk ("exit=$($r9SinglePlain.ExitCode), intact=$r9SinglePlainIntact, out=$($r9SinglePlain.Combined)")
+		}
+		finally {
+			if ($null -ne (Get-PSDrive -Name $r9SingleLetter -ErrorAction SilentlyContinue)) {
+				Remove-PSDrive -Name $r9SingleLetter -Force -ErrorAction SilentlyContinue
+			}
+		}
+	}
+
 	$r9RoDir = New-D1Dest
 	$r9RoDest = Join-Path -Path $r9RoDir -ChildPath "SubtitleTranslate - OpenRouter.as"
 	$r9RoLog = Join-Path -Path $r9RoDir -ChildPath "install.log"
@@ -1269,11 +1319,13 @@ try {
 			DestinationPath = $r9RoRbDest
 			LogPath         = $r9RoRbLog
 		} -TimeoutMs 120000
+		$r9RoRbText = ConvertTo-PlainResultText -Text $r9RoRbResult.Combined
 		$r9RoRbBaks = @(Get-ChildItem -LiteralPath $r9RoRbDir -Force | Where-Object { $_.Name -like "*.bak-codex-*" })
 		$r9RoRbDestRo = (Test-Path -LiteralPath $r9RoRbDest -PathType Leaf) -and (([System.IO.File]::GetAttributes($r9RoRbDest) -band [System.IO.FileAttributes]::ReadOnly) -ne 0)
 		$r9RoRbBakRo = ($r9RoRbBaks.Count -eq 1) -and (([System.IO.File]::GetAttributes($r9RoRbBaks[0].FullName) -band [System.IO.FileAttributes]::ReadOnly) -ne 0)
-		$r9RoRbOk = ($r9RoRbResult.ExitCode -ne 0) -and $r9RoRbDestRo -and $r9RoRbBakRo -and ((Get-Sha256 -Path $r9RoRbDest) -eq $r9RoRbOrigHash) -and ((Get-Sha256 -Path $r9RoRbBaks[0].FullName) -eq $r9RoRbOrigHash)
-		Add-Result "R9-ReadOnlyBackup" "Post-replace rollback preserves ReadOnly attribute on both backup and restored destination" $r9RoRbOk ("exit=$($r9RoRbResult.ExitCode), destRo=$r9RoRbDestRo, bakRo=$r9RoRbBakRo, out=$($r9RoRbResult.Combined)")
+		$r9RoRbLogError = (Test-Path -LiteralPath $r9RoRbLog -PathType Leaf) -and ((Get-Content -LiteralPath $r9RoRbLog -First 1) -eq "ERROR")
+		$r9RoRbOk = ($r9RoRbResult.ExitCode -ne 0) -and ($r9RoRbText -match "Installedfileverificationfailed") -and ($r9RoRbText -match "previousstatewasrestored") -and $r9RoRbDestRo -and $r9RoRbBakRo -and ((Get-Sha256 -Path $r9RoRbDest) -eq $r9RoRbOrigHash) -and ((Get-Sha256 -Path $r9RoRbBaks[0].FullName) -eq $r9RoRbOrigHash) -and $r9RoRbLogError
+		Add-Result "R9-ReadOnlyBackup" "Post-replace rollback preserves ReadOnly attribute on both backup and restored destination" $r9RoRbOk ("exit=$($r9RoRbResult.ExitCode), destRo=$r9RoRbDestRo, bakRo=$r9RoRbBakRo, logError=$r9RoRbLogError, out=$($r9RoRbResult.Combined)")
 	}
 
 	# Verify repo remained untouched
