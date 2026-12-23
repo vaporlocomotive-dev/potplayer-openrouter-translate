@@ -317,13 +317,30 @@ function Get-BestEffortCollisionPath {
 			}
 			$resolvedDrivePath = ""
 			if (-not [string]::IsNullOrWhiteSpace($psDriveInfo.Root)) {
-				$restForRoot = $psDriveRest.TrimStart('\', '/')
+				$isDriveRooted = $psDriveRest.StartsWith('\') -or $psDriveRest.StartsWith('/')
 				try {
-					if ([string]::IsNullOrEmpty($restForRoot)) {
-						$resolvedDrivePath = [System.IO.Path]::GetFullPath($psDriveInfo.Root)
+					if ($isDriveRooted) {
+						$restForRoot = $psDriveRest.TrimStart('\', '/')
+						if ([string]::IsNullOrEmpty($restForRoot)) {
+							$resolvedDrivePath = [System.IO.Path]::GetFullPath($psDriveInfo.Root)
+						}
+						else {
+							$resolvedDrivePath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($psDriveInfo.Root, $restForRoot))
+						}
 					}
 					else {
-						$resolvedDrivePath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($psDriveInfo.Root, $restForRoot))
+						$baseDir = if (-not [string]::IsNullOrEmpty($psDriveInfo.CurrentLocation)) {
+							[System.IO.Path]::Combine($psDriveInfo.Root, $psDriveInfo.CurrentLocation.TrimStart('\', '/'))
+						}
+						else {
+							$psDriveInfo.Root
+						}
+						if ([string]::IsNullOrEmpty($psDriveRest)) {
+							$resolvedDrivePath = [System.IO.Path]::GetFullPath($baseDir)
+						}
+						else {
+							$resolvedDrivePath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($baseDir, $psDriveRest))
+						}
 					}
 				}
 				catch {
@@ -668,6 +685,9 @@ try {
 
 		$temporaryPath = ""
 		$backupPath = $candidateBackupPath
+		if ($clearedReadOnly) {
+			try { [System.IO.File]::SetAttributes($backupPath, $destAttrs) } catch {}
+		}
 
 		try {
 			$installedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $DestinationPath).Hash
@@ -685,6 +705,9 @@ try {
 					}
 				}
 				[System.IO.File]::Copy($backupPath, $DestinationPath, $true)
+				if ($clearedReadOnly) {
+					try { [System.IO.File]::SetAttributes($DestinationPath, $destAttrs) } catch {}
+				}
 			}
 			catch {
 				throw "Install failed: $verifyError Rollback also failed: $($_.Exception.Message)"
