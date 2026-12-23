@@ -737,7 +737,7 @@ string SanitizeLangName(string raw)
 
 bool IsRedactionBoundary(string ch)
 {
-	return ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "\"" || ch == "'" || ch == ";" || ch == "," || ch == "&" || ch == "?" || ch == "(" || ch == ")" || ch == "[" || ch == "]" || ch == "{" || ch == "}" || ch == "<" || ch == ">" || ch == "=" || ch == ":" || ch == "/" || ch == "\\";
+	return ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "\"" || ch == "'" || ch == "`" || ch == ";" || ch == "," || ch == "&" || ch == "?" || ch == "(" || ch == ")" || ch == "[" || ch == "]" || ch == "{" || ch == "}" || ch == "<" || ch == ">" || ch == "=" || ch == ":" || ch == "/" || ch == "\\";
 }
 
 bool IsSecretDelimiter(string ch)
@@ -837,7 +837,7 @@ bool TryParseQuotedParam(string text, int valueStart, string valQuote, string ke
 	while (probeEnd < len)
 	{
 		string ch = text.substr(probeEnd, 1);
-		if (IsSecretDelimiter(ch)) break;
+		if (IsSecretDelimiter(ch) || ch == "`") break;
 		probeEnd++;
 	}
 
@@ -853,12 +853,12 @@ bool TryParseQuotedParam(string text, int valueStart, string valQuote, string ke
 	{
 		innerQuote = text.substr(probeEnd, 2);
 	}
-	else if (probeEnd < len && (text.substr(probeEnd, 1) == "\"" || text.substr(probeEnd, 1) == "'"))
+	else if (probeEnd < len && (text.substr(probeEnd, 1) == "\"" || text.substr(probeEnd, 1) == "'" || text.substr(probeEnd, 1) == "`"))
 	{
 		innerQuote = text.substr(probeEnd, 1);
 	}
 
-	if (innerQuote.empty() || innerQuote == valQuote || (valQuote.empty() && innerQuote == keyQuote))
+	if (innerQuote.empty() || innerQuote == valQuote || (valQuote.empty() && innerQuote == keyQuote && innerQuote != "`"))
 	{
 		return false;
 	}
@@ -875,9 +875,9 @@ bool TryParseQuotedParam(string text, int valueStart, string valQuote, string ke
 		{
 			string ch = text.substr(candidateEnd, 1);
 			if (ch == "\r" || ch == "\n") break;
-			if (innerQuote == "\"" || innerQuote == "'")
+			if (innerQuote == "\"" || innerQuote == "'" || innerQuote == "`")
 			{
-				if (ch == "\\" && candidateEnd + 1 < len)
+				if (innerQuote != "`" && ch == "\\" && candidateEnd + 1 < len)
 				{
 					string nextCh = text.substr(candidateEnd + 1, 1);
 					if (nextCh == "\"" || nextCh == "'" || nextCh == "\\")
@@ -886,6 +886,7 @@ bool TryParseQuotedParam(string text, int valueStart, string valQuote, string ke
 						continue;
 					}
 				}
+				if (innerQuote == "`" && (valQuote == "\"" || valQuote == "'") && ch == valQuote) break;
 				if (ch == innerQuote) break;
 			}
 			else
@@ -1057,7 +1058,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 		else if (valueStart < len)
 		{
 			string openQuote = text.substr(valueStart, 1);
-			if (openQuote == "\"" || openQuote == "'")
+			if (openQuote == "\"" || openQuote == "'" || openQuote == "`")
 			{
 				valQuote = openQuote;
 				valueStart++;
@@ -1110,7 +1111,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 						else if (valueStart < len)
 						{
 							string postSchemeQuote = text.substr(valueStart, 1);
-							if (postSchemeQuote == "\"" || postSchemeQuote == "'")
+							if (postSchemeQuote == "\"" || postSchemeQuote == "'" || postSchemeQuote == "`")
 							{
 								valQuote = postSchemeQuote;
 								valueStart++;
@@ -1157,9 +1158,9 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			while (valueEnd < len)
 			{
 				string ch = text.substr(valueEnd, 1);
-				if (valQuote == "\"" || valQuote == "'")
+				if (valQuote == "\"" || valQuote == "'" || valQuote == "`")
 				{
-					if (ch == "\\" && valueEnd + 1 < len)
+					if (valQuote != "`" && ch == "\\" && valueEnd + 1 < len)
 					{
 						string nextCh = text.substr(valueEnd + 1, 1);
 						if (nextCh == "\"" || nextCh == "'" || nextCh == "\\")
@@ -1256,7 +1257,7 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 			keyQuote = text.substr(idx - 2, 2);
 			keyStart = idx - 2;
 		}
-		else if (idx >= 1 && idx - 1 >= outPos && (text.substr(idx - 1, 1) == "\"" || text.substr(idx - 1, 1) == "'"))
+		else if (idx >= 1 && idx - 1 >= outPos && (text.substr(idx - 1, 1) == "\"" || text.substr(idx - 1, 1) == "'" || text.substr(idx - 1, 1) == "`"))
 		{
 			keyQuote = text.substr(idx - 1, 1);
 			keyStart = idx - 1;
@@ -1320,7 +1321,7 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 			valQuote = text.substr(valueStart, 2);
 			valueStart += 2;
 		}
-		else if (valueStart < len && (text.substr(valueStart, 1) == "\"" || text.substr(valueStart, 1) == "'"))
+		else if (valueStart < len && (text.substr(valueStart, 1) == "\"" || text.substr(valueStart, 1) == "'" || text.substr(valueStart, 1) == "`"))
 		{
 			valQuote = text.substr(valueStart, 1);
 			valueStart++;
@@ -1386,7 +1387,7 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 									else break;
 								}
 							}
-							else if (valueStart < len && (text.substr(valueStart, 1) == "\"" || text.substr(valueStart, 1) == "'"))
+							else if (valueStart < len && (text.substr(valueStart, 1) == "\"" || text.substr(valueStart, 1) == "'" || text.substr(valueStart, 1) == "`"))
 							{
 								hadPostSchemeQuote = true;
 								valQuote = text.substr(valueStart, 1);
@@ -1499,7 +1500,7 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 			while (valueEnd < len)
 			{
 				string ch = text.substr(valueEnd, 1);
-				if (valQuote == "\"" || valQuote == "'")
+				if (valQuote == "\"" || valQuote == "'" || valQuote == "`")
 				{
 					if (hadPostSchemeQuote && !outerValQuote.empty() && outerValQuote != valQuote &&
 						valueEnd + outerValQuote.length() <= len &&
@@ -1507,7 +1508,7 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 					{
 						break;
 					}
-					if (ch == "\\" && valueEnd + 1 < len)
+					if (valQuote != "`" && ch == "\\" && valueEnd + 1 < len)
 					{
 						string nextCh = text.substr(valueEnd + 1, 1);
 						if (nextCh == "\"" || nextCh == "'" || nextCh == "\\")
@@ -1516,7 +1517,7 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 							continue;
 						}
 					}
-					if (hadPostSchemeQuote)
+					if (hadPostSchemeQuote || valQuote == "`")
 					{
 						if (ch == "\r" || ch == "\n" || ch == valQuote) break;
 						valueEnd++;

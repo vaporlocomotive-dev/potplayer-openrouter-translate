@@ -4405,6 +4405,81 @@ def run_part_b(suite: Suite, program: Program) -> None:
         out_r72_2 = vm.call_func("RedactSecrets", out_r72)
         suite.eq("R7.2-BearerRedaction-Idempotency", f"Idempotent: {label}", out_r72_2, out_r72)
 
+    # Backtick-quoted secret value/key and boundary redaction tests (lmstudio#11 parity)
+    backtick_exact_cases: List[Tuple[str, str, str, str]] = [
+        ("api_key colon backtick", "api_key: `SECRETVAL123`", "SECRETVAL123", "api_key: `[REDACTED]`"),
+        ("api_key equals backtick", "api_key=`SECRETVAL123`", "SECRETVAL123", "api_key=`[REDACTED]`"),
+        ("token equals backtick", "token=`SECRETVAL123`", "SECRETVAL123", "token=`[REDACTED]`"),
+        ("token spaced equals backtick", "token = `SECRETVAL123`", "SECRETVAL123", "token = `[REDACTED]`"),
+        ("secret equals backtick", "secret=`SECRETVAL123`", "SECRETVAL123", "secret=`[REDACTED]`"),
+        ("password equals backtick", "password=`SECRETVAL123`", "SECRETVAL123", "password=`[REDACTED]`"),
+        ("x-api-key colon backtick", "x-api-key: `SECRETVAL123`", "SECRETVAL123", "x-api-key: `[REDACTED]`"),
+        ("Bearer backtick", "Bearer `SECRETVAL123`", "SECRETVAL123", "Bearer `[REDACTED]`"),
+        ("Bearer tab backtick", "Bearer\t`SECRETVAL123`", "SECRETVAL123", "Bearer\t`[REDACTED]`"),
+        ("Bearer base64 backtick", "Bearer `dXNlcjpwYXNzMTIzNA==`", "dXNlcjpwYXNzMTIzNA==", "Bearer `[REDACTED]`"),
+        ("Bearer spaces backtick", "Bearer `secret with spaces`", "secret with spaces", "Bearer `[REDACTED]`"),
+        ("Bearer token= spaces backtick", "Bearer token=`secret with spaces`", "secret with spaces", "Bearer token=`[REDACTED]`"),
+        ("Authorization Bearer backtick", "Authorization: Bearer `SECRETVAL123`", "SECRETVAL123", "Authorization: Bearer `[REDACTED]`"),
+        ("Authorization backtick Bearer", "Authorization: `Bearer SECRETVAL123`", "SECRETVAL123", "Authorization: `Bearer [REDACTED]`"),
+        ("Authorization backtick Basic", "Authorization: `Basic dXNlcjpwYXNz`", "dXNlcjpwYXNz", "Authorization: `Basic [REDACTED]`"),
+        ("Authorization Basic backtick", "Authorization: Basic `dXNlcjpwYXNz`", "dXNlcjpwYXNz", "Authorization: Basic `[REDACTED]`"),
+        ("Authorization Bearer token= backtick spaces", "Authorization: Bearer token=`part1 part2`", "part2", "Authorization: Bearer token=`[REDACTED]`"),
+        ("backtick key Authorization Bearer token= backtick spaces", "`Authorization`: Bearer token=`part1 part2`", "part2", "`Authorization`: Bearer token=`[REDACTED]`"),
+        ("JSON Authorization Bearer token= unclosed backtick", '{"Authorization": "Bearer token=`part1 part2"}', "part2", '{"Authorization": "Bearer token=`[REDACTED]"}'),
+        ("JSON Authorization Bearer unclosed backtick", '{"Authorization": "Bearer `part1 part2"}', "part2", '{"Authorization": "Bearer `[REDACTED]"}'),
+        ("JSON msg Bearer unclosed backtick", '{"msg": "Bearer `part1 part2"}', "part2", '{"msg": "Bearer `[REDACTED]"}'),
+        ("backtick key api_key colon backtick val", "`api_key`: `SECRETVAL123`", "SECRETVAL123", "`api_key`: `[REDACTED]`"),
+        ("backtick key api_key colon unquoted val", "`api_key`: SECRETVAL123", "SECRETVAL123", "`api_key`: [REDACTED]"),
+        ("backtick key token colon backtick val", "`token`: `SECRETVAL123`", "SECRETVAL123", "`token`: `[REDACTED]`"),
+        ("backtick key token spaced equals backtick val", "`token` = `SECRETVAL123`", "SECRETVAL123", "`token` = `[REDACTED]`"),
+        ("backtick key password colon backtick spaces", "`password`: `secret with spaces`", "secret with spaces", "`password`: `[REDACTED]`"),
+        ("backtick key secret colon backtick val", "`secret`: `SECRETVAL123`", "SECRETVAL123", "`secret`: `[REDACTED]`"),
+        ("backtick key passwd colon backtick val", "`passwd`: `SECRETVAL123`", "SECRETVAL123", "`passwd`: `[REDACTED]`"),
+        ("backtick key Authorization backtick Basic", "`Authorization`: `Basic SECRETVAL123`", "SECRETVAL123", "`Authorization`: `Basic [REDACTED]`"),
+        ("backtick key Authorization unquoted Basic", "`Authorization`: Basic SECRETVAL123", "SECRETVAL123", "`Authorization`: Basic [REDACTED]"),
+        ("backtick key Cookie backtick val", "`Cookie`: `sid=SECRETVAL123; a=1`", "SECRETVAL123", "`Cookie`: `[REDACTED]`"),
+        ("Cookie backtick val", "Cookie: `sid=SECRETVAL123; a=1`", "SECRETVAL123", "Cookie: `[REDACTED]`"),
+        ("Set-Cookie backtick val", "Set-Cookie: `sid=SECRETVAL123; Path=/`", "SECRETVAL123", "Set-Cookie: `[REDACTED]`"),
+        ("JSON embedded api_key backtick", '{"err": "api_key: `SECRETVAL123`"}', "SECRETVAL123", '{"err": "api_key: `[REDACTED]`"}'),
+        ("unclosed backtick api_key", "api_key: `SECRETVAL123", "SECRETVAL123", "api_key: `[REDACTED]"),
+        ("unclosed backtick Bearer", "Bearer `SECRETVAL123", "SECRETVAL123", "Bearer `[REDACTED]"),
+        ("spaces inside backtick api_key", "api_key: `secret with spaces`", "secret with spaces", "api_key: `[REDACTED]`"),
+        ("spaces inside backtick token=", "token = `secret with spaces`", "secret with spaces", "token = `[REDACTED]`"),
+        ("newline stops backtick value", "api_key: `line1\nnext: ok`", "line1", "api_key: `[REDACTED]\nnext: ok`"),
+        ("trailing backslash inside backtick Windows path", "`api_key`: `C:\\dir\\` next=ok", "C:\\dir\\", "`api_key`: `[REDACTED]` next=ok"),
+        ("backtick boundary sk-proj-", "err`sk-proj-mysecret123", "mysecret123", "err`[REDACTED]"),
+        ("backtick boundary sk-or-", "err`sk-or-v1-mysecret123", "mysecret123", "err`[REDACTED]"),
+        ("unquoted value with internal backtick no leak", "token=abc`def", "def", "token=[REDACTED]"),
+        ("quoted value with internal backtick no leak", '{"token": "foo`bar"}', "bar", '{"token": "[REDACTED]"}'),
+        ("empty backtick value unchanged", "api_key: ``", "", "api_key: ``"),
+    ]
+    for label, inp, forbidden, expected in backtick_exact_cases:
+        vm.reset()
+        out_bt = vm.call_func("RedactSecrets", inp)
+        leaked = forbidden != "" and forbidden in out_bt
+        suite.check(
+            "BacktickRedaction",
+            label,
+            out_bt == expected and not leaked,
+            f"expected={expected!r}, actual={out_bt!r}, leaked={leaked}",
+        )
+        out_bt_2 = vm.call_func("RedactSecrets", out_bt)
+        suite.eq("BacktickRedaction-Idempotency", f"Idempotent: {label}", out_bt_2, out_bt)
+
+    # SSE error event carrying backtick-quoted secret must be redacted.
+    for label, sse_payload, forbidden, expected_err in [
+        ("SSE error api_key backtick", "event: error\ndata: api_key: `SECRETVAL123`\n\n", "SECRETVAL123", "API error: api_key: `[REDACTED]`"),
+        ("SSE error backtick key and spaces", "event: error\ndata: `api_key`: `secret with spaces`\n\n", "secret with spaces", "API error: `api_key`: `[REDACTED]`"),
+    ]:
+        vm.reset()
+        sse_ok, _sse_content, actual_err = call_sse(sse_payload)
+        suite.check(
+            "BacktickRedaction-SSE",
+            label,
+            sse_ok is True and forbidden not in actual_err and actual_err == expected_err,
+            f"ok={sse_ok!r}, expected={expected_err!r}, actual={actual_err!r}",
+        )
+
     # Ensure every opened HTTP handle was closed
     unclosed = [r.url for r in vm.http_calls if not r.closed]
     suite.check("PartB-HTTP", "All opened HTTP handles closed", len(unclosed) == 0, f"unclosed={unclosed}")
