@@ -1202,6 +1202,15 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 							valueEnd += bsCount;
 							continue;
 						}
+						if (bsCount == 1 && afterBs < len)
+						{
+							string afterCh = text.substr(afterBs, 1);
+							if (text.substr(valueEnd, 2) != valQuote && afterCh != "\r" && afterCh != "\n")
+							{
+								valueEnd += 2;
+								continue;
+							}
+						}
 						break;
 					}
 					if (ch == "\r" || ch == "\n") break;
@@ -1548,6 +1557,15 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 						{
 							valueEnd += bsCount;
 							continue;
+						}
+						if (bsCount == 1 && afterBs < len)
+						{
+							string afterCh = text.substr(afterBs, 1);
+							if (text.substr(valueEnd, 2) != valQuote && afterCh != "\r" && afterCh != "\n")
+							{
+								valueEnd += 2;
+								continue;
+							}
 						}
 						break;
 					}
@@ -1937,7 +1955,7 @@ bool IsWindowsPathToken(string tok)
 	while (start < len)
 	{
 		string ch = tok.substr(start, 1);
-		if (ch == "\"" || ch == "'" || ch == "(" || ch == "[" || ch == "{" || ch == "<" ||
+		if (ch == "\"" || ch == "'" || ch == "(" || ch == "[" || ch == "{" || ch == "<" || ch == ">" ||
 			ch == "=" || ch == "," || ch == ";" || ch == "/" || ch == ":") start++;
 		else break;
 	}
@@ -1960,11 +1978,15 @@ bool IsWindowsPathTokenSpan(string text, int slashPos, int &out tokEnd)
 		string ch = text.substr(tokStart - 1, 1);
 		if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n" ||
 			ch == "=" || ch == "," || ch == ";" || ch == "/" ||
-			ch == "\"" || ch == "'" || ch == "(" || ch == "[" || ch == "{" || ch == "<")
+			ch == "\"" || ch == "'" || ch == "(" || ch == "[" || ch == "{" || ch == "<" || ch == ">")
 		{
 			break;
 		}
-		if (ch == ":" && tokStart != slashPos) break;
+		if (ch == ":")
+		{
+			bool isDriveColon = tokStart >= 2 && IsAsciiAlpha(text.substr(tokStart - 2, 1)) && tokStart < len && text.substr(tokStart, 1) == "\\";
+			if (!isDriveColon) break;
+		}
 		if (ch == "N" && tokStart >= 2 && text.substr(tokStart - 2, 1) == "\\") break;
 		tokStart--;
 	}
@@ -3245,6 +3267,95 @@ bool IsHexDigit(string ch)
 	return hex.find(ch) >= 0;
 }
 
+bool IsHttpUrlStartBoundary(string lower, int urlStart)
+{
+	if (urlStart <= 0) return true;
+	string prev = lower.substr(urlStart - 1, 1);
+	if (!IsAsciiAlphaNum(prev)) return true;
+	if (urlStart >= 3 && lower.substr(urlStart - 3, 1) == "%")
+	{
+		string esc = lower.substr(urlStart - 3, 3);
+		if (esc == "%20" || esc == "%09" || esc == "%0a" || esc == "%0d" ||
+			esc == "%22" || esc == "%27" || esc == "%28" || esc == "%29" ||
+			esc == "%3c" || esc == "%3e" || esc == "%5b" || esc == "%5d" ||
+			esc == "%2c" || esc == "%3b")
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+int FindNextHttpUrlStart(string lower, int pos)
+{
+	int len = lower.length();
+	int searchPos = pos;
+	while (searchPos < len)
+	{
+		int httpIdx = lower.find("http://", searchPos);
+		int httpsIdx = lower.find("https://", searchPos);
+		int urlStart = -1;
+		if (httpIdx >= 0) urlStart = httpIdx;
+		if (httpsIdx >= 0 && (urlStart < 0 || httpsIdx < urlStart)) urlStart = httpsIdx;
+		if (urlStart < 0) return -1;
+		if (IsHttpUrlStartBoundary(lower, urlStart)) return urlStart;
+		searchPos = urlStart + 1;
+	}
+	return -1;
+}
+
+bool IsEncodedThinkTagAt(string lower, int pos)
+{
+	int len = lower.length();
+	if (pos + 11 > len || lower.substr(pos, 3) != "%3c") return false;
+	if (pos + 11 <= len && lower.substr(pos, 11) == "%3cthink%3e") return true;
+	if (pos + 12 <= len && lower.substr(pos, 12) == "%3c/think%3e") return true;
+	if (pos + 14 <= len && lower.substr(pos, 14) == "%3c%2fthink%3e") return true;
+	if (pos + 13 <= len && lower.substr(pos, 13) == "%3cthought%3e") return true;
+	if (pos + 14 <= len && lower.substr(pos, 14) == "%3c/thought%3e") return true;
+	if (pos + 16 <= len && lower.substr(pos, 16) == "%3c%2fthought%3e") return true;
+	return false;
+}
+
+int FindHttpUrlEnd(string text, string lower, int urlStart)
+{
+	int len = text.length();
+	int schemeEnd = urlStart;
+	if (urlStart + 8 <= len && lower.substr(urlStart, 8) == "https://") schemeEnd = urlStart + 8;
+	else if (urlStart + 7 <= len && lower.substr(urlStart, 7) == "http://") schemeEnd = urlStart + 7;
+
+	bool hasPathOrQuery = false;
+	int urlEnd = urlStart;
+	while (urlEnd < len)
+	{
+		string ch = text.substr(urlEnd, 1);
+		if (IsAsciiWhitespace(ch) || ch == ")" || ch == "]" || ch == ">" || ch == "<" || ch == "\"" || ch == "'") break;
+		if (urlEnd >= schemeEnd && (ch == "/" || ch == "?")) hasPathOrQuery = true;
+		if (ch == "%" && urlEnd + 3 <= len)
+		{
+			string esc = lower.substr(urlEnd, 3);
+			if (esc == "%0a" || esc == "%0d" || esc == "%22" || esc == "%27" || esc == "%29" || esc == "%5d")
+			{
+				break;
+			}
+			if ((esc == "%3c" || esc == "%3e") && !hasPathOrQuery)
+			{
+				break;
+			}
+			if (esc == "%3c" && IsEncodedThinkTagAt(lower, urlEnd))
+			{
+				break;
+			}
+			if (esc == "%20" && urlEnd >= schemeEnd && !hasPathOrQuery)
+			{
+				break;
+			}
+		}
+		urlEnd++;
+	}
+	return urlEnd;
+}
+
 string StripHttpUrls(string text)
 {
 	string lower = ToAsciiLower(text);
@@ -3254,12 +3365,7 @@ string StripHttpUrls(string text)
 
 	while (pos < len)
 	{
-		int httpIdx = lower.find("http://", pos);
-		int httpsIdx = lower.find("https://", pos);
-		int urlStart = -1;
-		if (httpIdx >= 0) urlStart = httpIdx;
-		if (httpsIdx >= 0 && (urlStart < 0 || httpsIdx < urlStart)) urlStart = httpsIdx;
-
+		int urlStart = FindNextHttpUrlStart(lower, pos);
 		if (urlStart < 0)
 		{
 			ret += text.substr(pos);
@@ -3267,13 +3373,7 @@ string StripHttpUrls(string text)
 		}
 
 		ret += text.substr(pos, urlStart - pos);
-		int urlEnd = urlStart;
-		while (urlEnd < len)
-		{
-			string ch = text.substr(urlEnd, 1);
-			if (IsAsciiWhitespace(ch) || ch == ")" || ch == "]" || ch == ">" || ch == "\"" || ch == "'") break;
-			urlEnd++;
-		}
+		int urlEnd = FindHttpUrlEnd(text, lower, urlStart);
 		ret += " ";
 		pos = urlEnd;
 	}
@@ -3290,12 +3390,7 @@ string DecodeCommonUrlEscapesOutsideUrls(string text)
 
 	while (pos < len)
 	{
-		int httpIdx = lower.find("http://", pos);
-		int httpsIdx = lower.find("https://", pos);
-		int urlStart = -1;
-		if (httpIdx >= 0) urlStart = httpIdx;
-		if (httpsIdx >= 0 && (urlStart < 0 || httpsIdx < urlStart)) urlStart = httpsIdx;
-
+		int urlStart = FindNextHttpUrlStart(lower, pos);
 		if (urlStart < 0)
 		{
 			ret += DecodeCommonUrlEscapes(text.substr(pos));
@@ -3307,13 +3402,7 @@ string DecodeCommonUrlEscapesOutsideUrls(string text)
 			ret += DecodeCommonUrlEscapes(text.substr(pos, urlStart - pos));
 		}
 
-		int urlEnd = urlStart;
-		while (urlEnd < len)
-		{
-			string ch = text.substr(urlEnd, 1);
-			if (IsAsciiWhitespace(ch) || ch == ")" || ch == "]" || ch == ">" || ch == "\"" || ch == "'") break;
-			urlEnd++;
-		}
+		int urlEnd = FindHttpUrlEnd(text, lower, urlStart);
 		ret += text.substr(urlStart, urlEnd - urlStart);
 		pos = urlEnd;
 	}
@@ -3472,7 +3561,9 @@ int CountBridgedPercent20(string rawLower)
 			rightPos = rightSkipped;
 			rightSkipped = SkipProtectionTokenForward(rawLower, rightPos);
 		}
-		if (idx > 0 && IsUrlEncodedRightWordChar(rawLower, rightPos))
+		bool rightIsWord = IsUrlEncodedRightWordChar(rawLower, rightPos);
+		bool rightIsDigit = rightPos < len && DigitValue(rawLower.substr(rightPos, 1)) >= 0;
+		if (idx > 0 && (rightIsWord || rightIsDigit))
 		{
 			int leftPos = idx - 1;
 			int skipped = SkipProtectionTokenBackward(rawLower, leftPos);
@@ -3485,7 +3576,7 @@ int CountBridgedPercent20(string rawLower)
 			{
 				if (leftPos >= 0)
 				{
-					if (IsUrlEncodedLeftWordOrEscapeNeighbor(rawLower, leftPos))
+					if (rightIsWord && IsUrlEncodedLeftWordOrEscapeNeighbor(rawLower, leftPos))
 					{
 						count++;
 					}
@@ -3535,6 +3626,24 @@ int CountLeftAdjacentPercent20(string textLower)
 		int idx = textLower.find("%20", pos);
 		if (idx < 0) break;
 		if (idx > 0 && IsUrlEncodedLeftWordOrEscapeNeighbor(textLower, idx - 1))
+		{
+			count++;
+		}
+		pos = idx + 3;
+	}
+	return count;
+}
+
+int CountRightLetterAdjacentPercent20(string textLower)
+{
+	int count = 0;
+	int pos = 0;
+	int len = textLower.length();
+	while (pos < len)
+	{
+		int idx = textLower.find("%20", pos);
+		if (idx < 0) break;
+		if (idx + 3 < len && IsUrlEncodedRightWordChar(textLower, idx + 3))
 		{
 			count++;
 		}
@@ -3602,6 +3711,9 @@ bool IsLikelyUrlEncodedOutput(string text, string originalText)
 
 	int newLeftAdjSpace = CountLeftAdjacentPercent20(textLower) - CountLeftAdjacentPercent20(origLower);
 	if (newLeftAdjSpace > 0) return true;
+
+	int newRightAdjSpace = CountRightLetterAdjacentPercent20(textLower) - CountRightLetterAdjacentPercent20(origLower);
+	if (newRightAdjSpace > 0) return true;
 
 	int newBridgedSpace = CountBridgedPercent20(ToAsciiLower(noHttpText)) - CountBridgedPercent20(ToAsciiLower(noHttpOrig));
 	if (newBridgedSpace > 0) return true;

@@ -4887,6 +4887,181 @@ def run_part_b(suite: Suite, program: Program) -> None:
         "Hello",
     )
 
+    # ------------------------------------------------------------------
+    # Round 8.4 (R8.4) regression tests
+    # ------------------------------------------------------------------
+
+    # 1. R8.4-WinPath: multi-segment Windows paths and '>' left delimiter
+    r84_winpath_cases = [
+        r"C:\Users\Nina",
+        r"D:\Movies\New\clip.mkv",
+        r"C:\a\b\New",
+        r"C:\a\Nb\Nc",
+        r'Say: "C:\Users\Nina"',
+        r"Path: C:\Users\Nina",
+        r"file:C:\NewFolder",
+        r"path=C:\NewFolder",
+    ]
+    for wp in r84_winpath_cases:
+        wp_req, wp_parts, wp_toks, wp_ov = call_protect(wp)
+        suite.check(
+            "R8.4-WinPath",
+            f"ProtectMarkup leaves multi-segment path intact: {wp}",
+            wp_ov is False and wp_parts == [] and wp_toks == [] and wp_req == wp,
+            f"req={wp_req!r}, parts={wp_parts!r}, toks={wp_toks!r}",
+        )
+
+    for wp_html, wp_parts_exp, wp_req_exp in [
+        (r"<b>C:\New</b>", ["<b>", "</b>"], r"__POT_TAG_A__C:\New__POT_TAG_B__"),
+        (r"<i>C:\Users\Nina</i>", ["<i>", "</i>"], r"__POT_TAG_A__C:\Users\Nina__POT_TAG_B__"),
+        (r"a\NC:\NewFolder", [r"\N"], r"a__POT_TAG_A__C:\NewFolder"),
+    ]:
+        wp_req, wp_parts, wp_toks, wp_ov = call_protect(wp_html)
+        suite.check(
+            "R8.4-WinPath",
+            f"ProtectMarkup preserves path alongside markup/\\N: {wp_html}",
+            wp_ov is False and wp_parts == wp_parts_exp and wp_req == wp_req_exp,
+            f"req={wp_req!r}, parts={wp_parts!r}, toks={wp_toks!r}",
+        )
+        tok_end_box = VarBox(-1)
+        slash_pos = wp_html.rfind(r"\N")
+        suite.eq(
+            "R8.4-WinPath",
+            f"IsWindowsPathTokenSpan recognizes path directly: {wp_html}",
+            vm.call_func("IsWindowsPathTokenSpan", wp_html, slash_pos, tok_end_box),
+            True,
+        )
+
+    # Standalone ASS \N must still be protected
+    wp_sa_req, wp_sa_parts, wp_sa_toks, wp_sa_ov = call_protect(r"Line 1\NLine 2")
+    suite.check(
+        "R8.4-WinPath",
+        "Standalone ASS \\N is still protected",
+        wp_sa_ov is False
+        and wp_sa_parts == [r"\N"]
+        and wp_sa_toks == ["__POT_TAG_A__"]
+        and wp_sa_req == "Line 1__POT_TAG_A__Line 2",
+        f"req={wp_sa_req!r}, parts={wp_sa_parts!r}, toks={wp_sa_toks!r}",
+    )
+
+    # 2. R8.4-UrlBoundary: URL start boundary and percent-encoded delimiter endings
+    r84_url_cases = [
+        ("Visit%20https://example.com%20now", "English", "Visit https://example.com now", "Visit https://example.com now"),
+        ("See%20https://a.com%20Hello%2C%20world%21", "English", "See https://a.com Hello, world!", "See https://a.com Hello, world!"),
+        ("(see%20https://a.com/foo%29%20bar", "English", "(see https://a.com/foo) bar", "(see https://a.com/foo) bar"),
+        ("%3Cthink%3Esee%20https://example.com%3C/think%3E%20Hello", "English", "Hello", "Hello"),
+        (
+            "Visitez https://example.com/my%20file.pdf?a=1%26b=2 et%20demain",
+            "French",
+            "Visit https://example.com/my%20file.pdf?a=1%26b=2 and tomorrow",
+            "Visitez https://example.com/my%20file.pdf?a=1%26b=2 et demain",
+        ),
+        (
+            "See https://example.com/?q=%3Ca%3E and%20go",
+            "English",
+            "See https://example.com/?q=%3Ca%3E and go",
+            "See https://example.com/?q=%3Ca%3E and go",
+        ),
+        (
+            "<i>https://example.com/a%20b</i> Hello",
+            "English",
+            "<i>https://example.com/a%20b</i> Hello",
+            "<i>https://example.com/a%20b</i> Hello",
+        ),
+    ]
+    for raw_in, dst_lang, orig_in, expected_out in r84_url_cases:
+        vm.reset()
+        actual = vm.call_func("CleanTranslatedText", raw_in, dst_lang, orig_in)
+        suite.eq(
+            "R8.4-UrlBoundary",
+            f"CleanTranslatedText handles URL boundary: {raw_in}",
+            actual,
+            expected_out,
+        )
+    suite.eq(
+        "R8.4-UrlBoundary",
+        "Non-boundary myhttp:// is not treated as HTTP URL in StripHttpUrls",
+        vm.call_func("StripHttpUrls", "myhttp://example.com%20now"),
+        "myhttp://example.com%20now",
+    )
+    suite.eq(
+        "R8.4-UrlBoundary",
+        "Non-boundary myhttp:// decodes escapes normally",
+        vm.call_func("DecodeCommonUrlEscapesOutsideUrls", "myhttp://example.com%20now"),
+        "myhttp://example.com now",
+    )
+
+    # 3. R8.4-SinglePercent20: detect right-letter-adjacent & bridged-digit %20 without Turkish FPs
+    r84_p20_tp_cases = [
+        ("%20Hello", "Hello", "Hello"),
+        ('"%20Hello"', '"Hello"', '" Hello"'),
+        ("—%20Wait", "—Wait", "— Wait"),
+        ("[%20Hello]", "[Hello]", "[ Hello]"),
+        (" %20World", " World", "World"),
+        ("Hello!%20123", "Hello! 123", "Hello! 123"),
+    ]
+    for raw_in, orig_in, expected_clean in r84_p20_tp_cases:
+        vm.reset()
+        suite.eq(
+            "R8.4-SinglePercent20",
+            f"IsLikelyUrlEncodedOutput True: {raw_in!r}",
+            vm.call_func("IsLikelyUrlEncodedOutput", raw_in, orig_in),
+            True,
+        )
+        suite.eq(
+            "R8.4-SinglePercent20",
+            f"CleanTranslatedText decodes: {raw_in!r}",
+            vm.call_func("CleanTranslatedText", raw_in, "English", orig_in),
+            expected_clean,
+        )
+
+    r84_p20_fp_cases = [
+        ("%20 indirim", "20% discount"),
+        ("%200.", "200%."),
+        ("%20.", "20%."),
+        ("%20'si", "20% of it"),
+        ("%20-%20", "20%-20%"),
+        ("%20 ila %27", "20% to 27%"),
+    ]
+    for tr_out, tr_orig in r84_p20_fp_cases:
+        vm.reset()
+        suite.eq(
+            "R8.4-SinglePercent20",
+            f"Turkish FP IsLikelyUrlEncodedOutput False: {tr_out!r}",
+            vm.call_func("IsLikelyUrlEncodedOutput", tr_out, tr_orig),
+            False,
+        )
+        suite.eq(
+            "R8.4-SinglePercent20",
+            f"Turkish FP CleanTranslatedText preserves verbatim: {tr_out!r}",
+            vm.call_func("CleanTranslatedText", tr_out, "Turkish", tr_orig),
+            tr_out,
+        )
+
+    # 4. R8.4-RedactEscapedQuote: single-backslash escapes inside escaped-quote values
+    r84_redact_cases = [
+        (r'{\"token\": \"abc\nsecret123\", \"ok\": 1}', r'{\"token\": \"[REDACTED]\", \"ok\": 1}'),
+        (r'{\"token\": \"abc\'secret123\", \"ok\": 1}', r'{\"token\": \"[REDACTED]\", \"ok\": 1}'),
+        (r'{\"token\": \"abc\u0041secret\", \"ok\": 1}', r'{\"token\": \"[REDACTED]\", \"ok\": 1}'),
+        (r'{\"token\": \"abc\tsecret\", \"ok\": 1}', r'{\"token\": \"[REDACTED]\", \"ok\": 1}'),
+    ]
+    for inp, expected_red in r84_redact_cases:
+        vm.reset()
+        red1 = vm.call_func("RedactSecrets", inp)
+        red2 = vm.call_func("RedactSecrets", red1)
+        suite.eq(
+            "R8.4-RedactEscapedQuote",
+            f"Redacts escaped-quote value cleanly: {inp}",
+            red1,
+            expected_red,
+        )
+        suite.eq(
+            "R8.4-RedactEscapedQuote",
+            f"Idempotent redaction: {inp}",
+            red2,
+            red1,
+        )
+
     # Ensure every opened HTTP handle was closed
     unclosed = [r.url for r in vm.http_calls if not r.closed]
     suite.check("PartB-HTTP", "All opened HTTP handles closed", len(unclosed) == 0, f"unclosed={unclosed}")
