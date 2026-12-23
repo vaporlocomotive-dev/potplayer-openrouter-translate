@@ -289,16 +289,10 @@ function Get-BestEffortCollisionPath {
 	}
 
 	$hasPsDrivePrefix = $false
-	if ($candidate -match '^[A-Za-z]:') {
-		$hasPsDrivePrefix = $true
-		$adsIdx = $candidate.IndexOf(':', 2)
-		if ($adsIdx -ge 0) {
-			$candidate = $candidate.Substring(0, $adsIdx)
-		}
-	}
-	elseif ($candidate -match '^([A-Za-z0-9_.-]+):(.*)$') {
+	if ($candidate -match '^([A-Za-z0-9_.-]+):(.*)$') {
 		$driveName = $Matches[1]
 		$psDriveRest = $Matches[2]
+		$isSingleLetterDrive = ($driveName.Length -eq 1 -and $driveName -match '^[A-Za-z]$')
 		$psDriveInfo = $null
 		try {
 			$psDriveInfo = $ExecutionContext.SessionState.Drive.Get($driveName)
@@ -306,7 +300,23 @@ function Get-BestEffortCollisionPath {
 		catch {
 			$psDriveInfo = $null
 		}
-		if ($null -ne $psDriveInfo) {
+		$isRealOsDrive = $isSingleLetterDrive -and (
+			$null -eq $psDriveInfo -or
+			(
+				$null -ne $psDriveInfo.Provider -and
+				$psDriveInfo.Provider.Name -eq "FileSystem" -and
+				-not [string]::IsNullOrWhiteSpace($psDriveInfo.Root) -and
+				[string]::Equals($psDriveInfo.Root.TrimEnd('\', '/'), ($driveName + ':'), [System.StringComparison]::OrdinalIgnoreCase)
+			)
+		)
+		if ($isRealOsDrive) {
+			$hasPsDrivePrefix = $true
+			$adsIdx = $candidate.IndexOf(':', 2)
+			if ($adsIdx -ge 0) {
+				$candidate = $candidate.Substring(0, $adsIdx)
+			}
+		}
+		elseif ($null -ne $psDriveInfo) {
 			if ($null -eq $psDriveInfo.Provider -or $psDriveInfo.Provider.Name -ne "FileSystem") {
 				return ""
 			}
@@ -317,13 +327,30 @@ function Get-BestEffortCollisionPath {
 			}
 			$resolvedDrivePath = ""
 			if (-not [string]::IsNullOrWhiteSpace($psDriveInfo.Root)) {
-				$restForRoot = $psDriveRest.TrimStart('\', '/')
+				$isDriveRooted = $psDriveRest.StartsWith('\') -or $psDriveRest.StartsWith('/')
 				try {
-					if ([string]::IsNullOrEmpty($restForRoot)) {
-						$resolvedDrivePath = [System.IO.Path]::GetFullPath($psDriveInfo.Root)
+					if ($isDriveRooted) {
+						$restForRoot = $psDriveRest.TrimStart('\', '/')
+						if ([string]::IsNullOrEmpty($restForRoot)) {
+							$resolvedDrivePath = [System.IO.Path]::GetFullPath($psDriveInfo.Root)
+						}
+						else {
+							$resolvedDrivePath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($psDriveInfo.Root, $restForRoot))
+						}
 					}
 					else {
-						$resolvedDrivePath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($psDriveInfo.Root, $restForRoot))
+						$baseDir = if (-not [string]::IsNullOrEmpty($psDriveInfo.CurrentLocation)) {
+							[System.IO.Path]::Combine($psDriveInfo.Root, $psDriveInfo.CurrentLocation.TrimStart('\', '/'))
+						}
+						else {
+							$psDriveInfo.Root
+						}
+						if ([string]::IsNullOrEmpty($psDriveRest)) {
+							$resolvedDrivePath = [System.IO.Path]::GetFullPath($baseDir)
+						}
+						else {
+							$resolvedDrivePath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($baseDir, $psDriveRest))
+						}
 					}
 				}
 				catch {
@@ -668,6 +695,9 @@ try {
 
 		$temporaryPath = ""
 		$backupPath = $candidateBackupPath
+		if ($clearedReadOnly) {
+			try { [System.IO.File]::SetAttributes($backupPath, $destAttrs) } catch {}
+		}
 
 		try {
 			$installedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $DestinationPath).Hash
@@ -685,6 +715,9 @@ try {
 					}
 				}
 				[System.IO.File]::Copy($backupPath, $DestinationPath, $true)
+				if ($clearedReadOnly) {
+					try { [System.IO.File]::SetAttributes($DestinationPath, $destAttrs) } catch {}
+				}
 			}
 			catch {
 				throw "Install failed: $verifyError Rollback also failed: $($_.Exception.Message)"

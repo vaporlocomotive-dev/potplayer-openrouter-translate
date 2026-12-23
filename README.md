@@ -122,7 +122,7 @@ Notes:
 - `ProtectSubtitleMarkup` protects up to 128 markup segments—HTML tags (`<i>`, `</font>`), ASS/SSA override blocks (`{\an8}`), and ASS inline escapes (`\N` always, outside Windows/UNC paths unless the subtitle contains ASS/SSA override blocks; `\n` and `\h` in subtitles containing ASS/SSA override blocks `{\...}`)—before translation and restores them afterward. If a single subtitle exceeds that limit, the extension aborts the request instead of sending later markup unprotected. Nested `<think>` / `<thought>` reasoning blocks are stripped when properly paired while unclosed or mismatched reasoning tags are rejected, and Markdown code-fence stripping only unwraps plain-text/subtitle/language tags.
 - `RequestTopP` sends `top_p` when set to a valid value in `(0, 1]`, omits `top_p` when left empty, and falls back to `0.9` for non-empty invalid or out-of-range values (such as `"0"`).
 - `EnableQualityRetry` can issue up to `MaxQualityRetries` extra billable requests when output formatting appears damaged (one by default, clamped to `0`–`5`).
-- `EnableSubtitleCache` reuses results for the same model, privacy settings, languages, and subtitle text until logout or extension reload (`MaxCacheItems` is clamped to `0`–`4096`).
+- `EnableSubtitleCache` reuses results for the same endpoint, model, privacy settings, languages, and subtitle text until logout or extension reload (`MaxCacheItems` is clamped to `0`–`4096`).
 - Enable `DebugMode` only while troubleshooting. API errors can then appear as subtitle text (capped at `512` UTF-8 bytes); active API keys (including JSON-escaped forms), prefixed tokens (`sk-or-`, `sk-proj-`, `sk-ant-`, `sk-svcacct-`, `gsk_`, `hf_`, `xai-`, `ghp_`, `gho_`, `github_pat_`, and generic `sk-` tokens with >= 16-character suffixes), `Authorization` / `Proxy-Authorization` / `Cookie` / `Set-Cookie` / `Bearer` credentials, URL userinfo, and secret query/header/JSON fields are redacted as `[REDACTED]`.
 - HTTP responses larger than `1 MB` are rejected before parsing.
 - Increase `RequestTimeoutMs` if the selected model is slow (clamped to `1000`–`300000` ms when positive).
@@ -143,7 +143,7 @@ Both options default to `false`. OpenRouter account-level privacy settings and e
 
 ### Optional App Attribution
 
-OpenRouter accepts optional `HTTP-Referer` and `X-OpenRouter-Title` headers. They are disabled by default for explicit opt-in. Both values must use printable US-ASCII characters, and `AppReferer` must be an `http://` or `https://` URL without a `#fragment`. To enable attribution, set both values to your project URL and title:
+OpenRouter accepts optional `HTTP-Referer` and `X-OpenRouter-Title` headers. They are disabled by default for explicit opt-in. `AppTitle` must use printable US-ASCII characters, while `AppReferer` must use visible US-ASCII characters (no spaces) and be an `http://` or `https://` URL with a valid host/port, no userinfo (`@`), no backslashes (`\`), and no `#fragment`. To enable attribution, set both values to your project URL and title:
 
 ```angelscript
 string AppReferer = "https://github.com/owner/repository";
@@ -161,6 +161,8 @@ Output:
 ```text
 dist\potplayer-openrouter-translate.zip
 ```
+
+Pass `-OutputDir <directory>` to write the ZIP to a different directory.
 
 The zip contains:
 
