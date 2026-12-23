@@ -5159,6 +5159,60 @@ def run_part_b(suite: Suite, program: Program) -> None:
         "(see https://a.com/foo) bar",
     )
 
+    # Round 8.6: closing delimiters on Windows path tokEnd + percent-encoded quote/bracket URL openers
+    for r86_label, r86_in, r86_expected_pos in [
+        ("(C:\\New)Hello\\NWorld", "(C:\\New)Hello\\NWorld", 13),
+        ("[C:\\New]Hello\\NWorld", "[C:\\New]Hello\\NWorld", 13),
+        ("{C:\\New}Hello\\NWorld", "{C:\\New}Hello\\NWorld", 13),
+        ("C:\\New/Hello\\NWorld", "C:\\New/Hello\\NWorld", 12),
+    ]:
+        vm.reset()
+        suite.eq(
+            "R8.6-WinPathTokEnd",
+            f"FindAssEscapeStart protects trailing \\N after closing delimiter: {r86_label}",
+            vm.call_func("FindAssEscapeStart", r86_in, 0, False),
+            r86_expected_pos,
+        )
+
+    for r86_u_label, r86_u_in in [
+        ("%22https://a.com/foo%22%20%E2%80%AEsecret", "%22https://a.com/foo%22%20%E2%80%AEsecret"),
+        ("%27https://a.com/foo%27%20%E2%80%AEsecret", "%27https://a.com/foo%27%20%E2%80%AEsecret"),
+        ("href=%22https://a.com/path%22%20%20world", "href=%22https://a.com/path%22%20%20world"),
+        ("%28https://a.com/foo%29%20%E2%80%AEsecret", "%28https://a.com/foo%29%20%E2%80%AEsecret"),
+        ("%5bhttps://a.com/foo%5d%20%E2%80%AEsecret", "%5bhttps://a.com/foo%5d%20%E2%80%AEsecret"),
+        ("%28https://a.com/foo%29%20bar", "%28https://a.com/foo%29%20bar"),
+        ("%28see%20https://a.com/foo%29%20%E2%80%AEsecret", "%28see%20https://a.com/foo%29%20%E2%80%AEsecret"),
+    ]:
+        vm.reset()
+        suite.eq(
+            "R8.6-UrlEncodedOpeners",
+            f"ContainsUrlEncodedToken detects trailing escapes after percent-quoted/bracketed URL: {r86_u_label}",
+            vm.call_func("ContainsUrlEncodedToken", r86_u_in, ""),
+            True,
+        )
+
+    vm.reset()
+    suite.eq(
+        "R8.6-UrlEncodedOpeners",
+        "DecodeCommonUrlEscapesOutsideUrls decodes outside %22-quoted URL while keeping URL intact",
+        vm.call_func("DecodeCommonUrlEscapesOutsideUrls", "%22https://a.com/my%20file%22%20bar"),
+        '"https://a.com/my%20file" bar',
+    )
+    vm.reset()
+    suite.eq(
+        "R8.6-UrlEncodedOpeners",
+        "DecodeCommonUrlEscapesOutsideUrls decodes outside %28-bracketed URL while keeping URL intact",
+        vm.call_func("DecodeCommonUrlEscapesOutsideUrls", "%28https://a.com/my%20file%29%20bar"),
+        "(https://a.com/my%20file) bar",
+    )
+    vm.reset()
+    suite.eq(
+        "R8.6-UrlEncodedOpeners",
+        "DecodeCommonUrlEscapesOutsideUrls decodes outside %5b-bracketed URL while keeping URL intact",
+        vm.call_func("DecodeCommonUrlEscapesOutsideUrls", "%5bhttps://a.com/my%20file%5d%20bar"),
+        "[https://a.com/my%20file] bar",
+    )
+
     # Ensure every opened HTTP handle was closed
     unclosed = [r.url for r in vm.http_calls if not r.closed]
     suite.check("PartB-HTTP", "All opened HTTP handles closed", len(unclosed) == 0, f"unclosed={unclosed}")

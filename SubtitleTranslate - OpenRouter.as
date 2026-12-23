@@ -1996,8 +1996,8 @@ bool IsWindowsPathTokenSpan(string text, int slashPos, int &out tokEnd)
 	{
 		string ch = text.substr(tokEnd, 1);
 		if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n" ||
-			ch == "<" || ch == ">" || ch == "," || ch == ";" || ch == "=" ||
-			ch == "\"" || ch == "'" || ch == "(" || ch == "[" || ch == "{")
+			ch == "<" || ch == ">" || ch == "," || ch == ";" || ch == "=" || ch == "/" ||
+			ch == "\"" || ch == "'" || ch == "(" || ch == ")" || ch == "[" || ch == "]" || ch == "{" || ch == "}")
 		{
 			break;
 		}
@@ -3343,7 +3343,7 @@ int FindHttpUrlEnd(string text, string lower, int urlStart)
 			{
 				break;
 			}
-			if ((esc == "%22" || esc == "%27") && !hasPathOrQuery)
+			if ((esc == "%22" || esc == "%27") && (!hasPathOrQuery || (urlStart >= 3 && lower.substr(urlStart - 3, 3) == esc)))
 			{
 				break;
 			}
@@ -3353,11 +3353,19 @@ int FindHttpUrlEnd(string text, string lower, int urlStart)
 				int unclosed = 0;
 				string openCh = (esc == "%29") ? "(" : "[";
 				string closeCh = (esc == "%29") ? ")" : "]";
+				string openEsc = (esc == "%29") ? "%28" : "%5b";
+				string closeEsc = esc;
 				for (int i = 0; i < urlStart; i++)
 				{
 					string pch = text.substr(i, 1);
 					if (pch == openCh) unclosed++;
 					else if (pch == closeCh && unclosed > 0) unclosed--;
+					else if (pch == "%" && i + 3 <= urlStart)
+					{
+						string pesc = lower.substr(i, 3);
+						if (pesc == openEsc) { unclosed++; i += 2; }
+						else if (pesc == closeEsc) { if (unclosed > 0) unclosed--; i += 2; }
+					}
 				}
 				if (unclosed > 0) break;
 			}
