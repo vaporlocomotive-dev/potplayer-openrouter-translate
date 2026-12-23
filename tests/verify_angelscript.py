@@ -4583,6 +4583,53 @@ def run_part_b(suite: Suite, program: Program) -> None:
         ("UTF8", "UTF8"),
     )
 
+    # 4. SSE non-JSON event: error followed immediately by another event: without blank line
+    vm.reset()
+    sse_err_no_blank = (
+        "event: error\n"
+        "data: bad gateway\n"
+        "event: message\n"
+        'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+    )
+    out_sse_err, _, _ = run_translate(
+        vm,
+        "Hello",
+        "English",
+        "Korean",
+        [(200, sse_err_no_blank)],
+        enable_retry=False,
+        debug_mode=True,
+    )
+    suite.check(
+        "R8-SseErrorFlush",
+        "Non-JSON event: error followed by event: message without blank line surfaces error",
+        "bad gateway" in out_sse_err.lower() and "hi" not in out_sse_err.lower(),
+        f"actual={out_sse_err!r}",
+    )
+
+    # Multi-line data: within a single event: error still accumulates
+    vm.reset()
+    sse_err_multiline = (
+        "event: error\n"
+        "data: upstream failure\n"
+        "data: retry later\n\n"
+    )
+    out_sse_ml, _, _ = run_translate(
+        vm,
+        "Hello",
+        "English",
+        "Korean",
+        [(200, sse_err_multiline)],
+        enable_retry=False,
+        debug_mode=True,
+    )
+    suite.check(
+        "R8-SseErrorFlush",
+        "Multi-line data: within a single event: error preserves both lines",
+        "upstream failure" in out_sse_ml.lower() and "retry later" in out_sse_ml.lower(),
+        f"actual={out_sse_ml!r}",
+    )
+
     # Ensure every opened HTTP handle was closed
     unclosed = [r.url for r in vm.http_calls if not r.closed]
     suite.check("PartB-HTTP", "All opened HTTP handles closed", len(unclosed) == 0, f"unclosed={unclosed}")

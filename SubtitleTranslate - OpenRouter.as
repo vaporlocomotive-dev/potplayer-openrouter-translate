@@ -2879,7 +2879,7 @@ bool TryParseSseResponse(string body, bool isHttpError, int status, string &out 
 			{
 				string pending = TrimWhitespace(eventData);
 				JsonValue probeRoot;
-				if (pending == "[DONE]" || (reader.parse(pending, probeRoot) && probeRoot.isObject()))
+				if (eventType == "error" || pending == "[DONE]" || (reader.parse(pending, probeRoot) && probeRoot.isObject()))
 				{
 					if (FlushSseEvent(eventType, eventData, isHttpError, status, parsedAnyChunk, sawDone, lastFinishReason, assembled, fatalErr))
 					{
