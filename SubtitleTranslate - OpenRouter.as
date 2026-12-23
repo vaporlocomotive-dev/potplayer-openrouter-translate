@@ -1516,12 +1516,9 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 							continue;
 						}
 					}
-					if (hadPostSchemeQuote)
-					{
-						if (ch == "\r" || ch == "\n" || ch == valQuote) break;
-						valueEnd++;
-						continue;
-					}
+					if (ch == "\r" || ch == "\n" || ch == valQuote) break;
+					valueEnd++;
+					continue;
 				}
 				else if (valQuote == "\\\"" || valQuote == "\\'")
 				{
@@ -1554,13 +1551,10 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 						}
 						break;
 					}
-					if (hadPostSchemeQuote)
-					{
-						if (ch == "\r" || ch == "\n") break;
-						if ((valQuote == "\\\"" && ch == "\"") || (valQuote == "\\'" && ch == "'")) break;
-						valueEnd++;
-						continue;
-					}
+					if (ch == "\r" || ch == "\n") break;
+					if ((valQuote == "\\\"" && ch == "\"") || (valQuote == "\\'" && ch == "'")) break;
+					valueEnd++;
+					continue;
 				}
 				if (IsSecretDelimiter(ch)) break;
 				valueEnd++;
@@ -3552,7 +3546,6 @@ bool IsLikelyUrlEncodedOutput(string text, string originalText)
 
 	if (CountSubstr(textLower, "%0a") > CountSubstr(origLower, "%0a")) return true;
 	if (CountSubstr(textLower, "%0d") > CountSubstr(origLower, "%0d")) return true;
-	if (CountSubstr(textLower, "%20") > CountSubstr(origLower, "%")) return true;
 
 	int newLeftAdjSpace = CountLeftAdjacentPercent20(textLower) - CountLeftAdjacentPercent20(origLower);
 	if (newLeftAdjSpace > 0) return true;
@@ -3800,24 +3793,26 @@ bool HasInstructionalWrapper(string text, string dstLang = "", string originalTe
 	return false;
 }
 
-bool IsInvalidCleanedOutput(string cleaned, array<string> &in protectedParts, array<string> &in protectedTokens, string originalText, string dstLang)
+bool IsInvalidCleanedOutput(string cleaned, array<string> &in protectedParts, array<string> &in protectedTokens, string originalText, string dstLang, string visibleOriginalText = "")
 {
+	string visOrig = visibleOriginalText.empty() ? originalText : visibleOriginalText;
 	if (cleaned.empty()) return true;
 	if (!HasTranslatableText(cleaned, protectedTokens)) return true;
-	if (HasInstructionalWrapper(cleaned, dstLang, originalText)) return true;
-	if (ContainsUrlEncodedToken(cleaned, originalText)) return true;
+	if (HasInstructionalWrapper(cleaned, dstLang, visOrig)) return true;
+	if (ContainsUrlEncodedToken(cleaned, visOrig)) return true;
 	if (HasInvalidProtectedTokens(cleaned, protectedParts, protectedTokens, originalText)) return true;
 	return false;
 }
 
-bool NeedsQualityRetry(string raw, string cleaned, array<string> &in protectedParts, array<string> &in protectedTokens, string originalText, string dstLang)
+bool NeedsQualityRetry(string raw, string cleaned, array<string> &in protectedParts, array<string> &in protectedTokens, string originalText, string dstLang, string visibleOriginalText = "")
 {
 	if (!EnableQualityRetry) return false;
 	if (raw.empty()) return false;
-	if (IsInvalidCleanedOutput(cleaned, protectedParts, protectedTokens, originalText, dstLang)) return true;
+	string visOrig = visibleOriginalText.empty() ? originalText : visibleOriginalText;
+	if (IsInvalidCleanedOutput(cleaned, protectedParts, protectedTokens, originalText, dstLang, visOrig)) return true;
 
 	string rawVisible = StripThinkBlocks(raw);
-	if (IsLikelyUrlEncodedOutput(rawVisible, originalText)) return true;
+	if (IsLikelyUrlEncodedOutput(rawVisible, visOrig)) return true;
 
 	return false;
 }
@@ -3909,21 +3904,21 @@ string Translate(string Text, string &in SrcLang, string &in DstLang)
 	bool hasProtectedTokens = protectedTokens.size() > 0;
 	string langPrompt = (safeSrcLang.empty() ? "Translate the subtitle" : "Translate from " + safeSrcLang) + " to " + safeDstLang + ".";
 	string raw = SendTranslationRequest(endpoint, SendHeader, BuildSystemPrompt(langPrompt, false, hasProtectedTokens), requestText);
-	string ret = raw.empty() ? "" : CleanTranslatedText(raw, safeDstLang, Text);
+	string ret = raw.empty() ? "" : CleanTranslatedText(raw, safeDstLang, requestText);
 
-	if (NeedsQualityRetry(raw, ret, protectedParts, protectedTokens, Text, safeDstLang))
+	if (NeedsQualityRetry(raw, ret, protectedParts, protectedTokens, Text, safeDstLang, requestText))
 	{
 		int maxRetries = GetEffectiveMaxQualityRetries();
 		for (int i = 0; i < maxRetries; i++)
 		{
 			string retryRaw = SendTranslationRequest(endpoint, SendHeader, BuildSystemPrompt(langPrompt, true, hasProtectedTokens), requestText);
-			string retryRet = retryRaw.empty() ? "" : CleanTranslatedText(retryRaw, safeDstLang, Text);
+			string retryRet = retryRaw.empty() ? "" : CleanTranslatedText(retryRaw, safeDstLang, requestText);
 
 			if (!retryRet.empty())
 			{
-				bool curInvalid = IsInvalidCleanedOutput(ret, protectedParts, protectedTokens, Text, safeDstLang);
-				bool retryInvalid = IsInvalidCleanedOutput(retryRet, protectedParts, protectedTokens, Text, safeDstLang);
-				bool retryNeedsMore = NeedsQualityRetry(retryRaw, retryRet, protectedParts, protectedTokens, Text, safeDstLang);
+				bool curInvalid = IsInvalidCleanedOutput(ret, protectedParts, protectedTokens, Text, safeDstLang, requestText);
+				bool retryInvalid = IsInvalidCleanedOutput(retryRet, protectedParts, protectedTokens, Text, safeDstLang, requestText);
+				bool retryNeedsMore = NeedsQualityRetry(retryRaw, retryRet, protectedParts, protectedTokens, Text, safeDstLang, requestText);
 				if (curInvalid ? (!retryInvalid || ret.empty()) : (!retryInvalid && !retryNeedsMore))
 				{
 					raw = retryRaw;
@@ -3934,7 +3929,7 @@ string Translate(string Text, string &in SrcLang, string &in DstLang)
 		}
 	}
 
-	if (!ret.empty() && IsInvalidCleanedOutput(ret, protectedParts, protectedTokens, Text, safeDstLang))
+	if (!ret.empty() && IsInvalidCleanedOutput(ret, protectedParts, protectedTokens, Text, safeDstLang, requestText))
 	{
 		last_error = "Model output failed subtitle format validation.";
 		ret = "";

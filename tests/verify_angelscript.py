@@ -4405,6 +4405,184 @@ def run_part_b(suite: Suite, program: Program) -> None:
         out_r72_2 = vm.call_func("RedactSecrets", out_r72)
         suite.eq("R7.2-BearerRedaction-Idempotency", f"Idempotent: {label}", out_r72_2, out_r72)
 
+    # ------------------------------------------------------------------
+    # Round 8 (R8) regression tests
+    # ------------------------------------------------------------------
+    # 1. R8-QuotedRedaction: ordinary quoted & JSON-escaped quoted values with spaces/delimiters
+    r8_quoted_cases: List[Tuple[str, str, str]] = [
+        (
+            "R8: JSON password with spaces",
+            '{"password": "my secret pass"}',
+            '{"password": "[REDACTED]"}',
+        ),
+        (
+            "R8: JSON client_secret with semicolon",
+            '{"client_secret": "part1;part2"}',
+            '{"client_secret": "[REDACTED]"}',
+        ),
+        (
+            "R8: JSON api_key with comma",
+            '{"api_key": "abc,def"}',
+            '{"api_key": "[REDACTED]"}',
+        ),
+        (
+            "R8: key=quoted password with space",
+            'password="hello world"',
+            'password="[REDACTED]"',
+        ),
+        (
+            "R8: JSON-escaped secret with space",
+            r'{\"secret\": \"part1 part2\"}',
+            r'{\"secret\": \"[REDACTED]\"}',
+        ),
+        (
+            "R8: JSON-escaped password with semicolon",
+            r'{\"password\": \"abc;def\"}',
+            r'{\"password\": \"[REDACTED]\"}',
+        ),
+        (
+            "R8: JSON-escaped single-quoted token with & and space",
+            r"{\'token\': \'x&y z\'}",
+            r"{\'token\': \'[REDACTED]\'}",
+        ),
+    ]
+    for label, inp, expected in r8_quoted_cases:
+        vm.reset()
+        out_r8 = vm.call_func("RedactSecrets", inp)
+        suite.eq("R8-QuotedRedaction", label, out_r8, expected)
+        out_r8_2 = vm.call_func("RedactSecrets", out_r8)
+        suite.eq(
+            "R8-QuotedRedaction-Idempotency",
+            f"Idempotent: {label}",
+            out_r8_2,
+            out_r8,
+        )
+
+    # 2. R8-UrlEncoded: Turkish prefix-percent false positives & true positives
+    r8_percent_fp_cases: List[Tuple[str, str, str]] = [
+        ("R8: Turkish %20 indirim", "One fifth off", "%20 indirim"),
+        ("R8: Turkish %200.", "Two hundred percent.", "%200."),
+        ("R8: Turkish %20.", "Twenty percent.", "%20."),
+    ]
+    for label, orig, translated in r8_percent_fp_cases:
+        vm.reset()
+        suite.eq(
+            "R8-UrlEncoded",
+            f"IsLikelyUrlEncodedOutput False: {label}",
+            vm.call_func("IsLikelyUrlEncodedOutput", translated, orig),
+            False,
+        )
+        out_r8, s_r8, d_r8 = run_translate(
+            vm,
+            orig,
+            "English",
+            "Turkish",
+            [(200, make_chat_json(translated))],
+            enable_retry=True,
+            max_retries=1,
+        )
+        suite.eq("R8-UrlEncoded", f"Translate preserves: {label}", out_r8, translated)
+        suite.eq("R8-UrlEncoded", f"Translate no retry: {label}", len(vm.http_calls), 1)
+        suite.eq("R8-UrlEncoded", f"Translate UTF8 langs: {label}", (s_r8, d_r8), ("UTF8", "UTF8"))
+
+    r8_percent_tp_cases: List[Tuple[str, str, str, str]] = [
+        ("R8: Hello%20world", "Hello world", "Hello%20world", "Hello world"),
+        ("R8: Wait.%20Stop.", "Wait. Stop.", "Wait.%20Stop.", "Wait. Stop."),
+        ("R8: Hello%2C%20world%21", "Hello, world!", "Hello%2C%20world%21", "Hello, world!"),
+        ("R8: <br%20/>", "a\nb", "<br%20/>", ""),
+    ]
+    for label, orig, encoded, decoded in r8_percent_tp_cases:
+        vm.reset()
+        suite.eq(
+            "R8-UrlEncoded",
+            f"IsLikelyUrlEncodedOutput True: {label}",
+            vm.call_func("IsLikelyUrlEncodedOutput", encoded, orig),
+            True,
+        )
+        cleaned = vm.call_func("CleanTranslatedText", encoded, "English", orig)
+        suite.eq("R8-UrlEncoded", f"CleanTranslatedText decodes: {label}", cleaned, decoded)
+
+    # 3. R8-MarkupVisibleOrig: Translate passes requestText for visible-text checks
+    out_r8_span, s_span, d_span = run_translate(
+        vm,
+        '<span style="color:red">안녕하세요</span>',
+        "Korean",
+        "English",
+        [(200, make_chat_json("Translation: __POT_TAG_A__Hello__POT_TAG_B__"))],
+        enable_retry=True,
+        max_retries=1,
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Span style colon does not suppress wrapper stripping",
+        out_r8_span,
+        '<span style="color:red">Hello</span>',
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Span style colon needs no retry",
+        len(vm.http_calls),
+        1,
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Span style colon UTF8 langs",
+        (s_span, d_span),
+        ("UTF8", "UTF8"),
+    )
+
+    out_r8_href_dec, s_href_dec, d_href_dec = run_translate(
+        vm,
+        '<a href="/a%20b%20c">Hello world</a>',
+        "English",
+        "Spanish",
+        [(200, make_chat_json("__POT_TAG_A__Hello%20world__POT_TAG_B__"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Href %20 does not hide URL-encoded output during clean",
+        out_r8_href_dec,
+        '<a href="/a%20b%20c">Hello world</a>',
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Href %20 clean UTF8 langs",
+        (s_href_dec, d_href_dec),
+        ("UTF8", "UTF8"),
+    )
+
+    out_r8_href_retry, s_href_retry, d_href_retry = run_translate(
+        vm,
+        '<a href="/a%20b%20c">Hello world</a>',
+        "English",
+        "Spanish",
+        [
+            (200, make_chat_json("__POT_TAG_A__Hello%20world__POT_TAG_B__")),
+            (200, make_chat_json("__POT_TAG_A__Hola mundo__POT_TAG_B__")),
+        ],
+        enable_retry=True,
+        max_retries=1,
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Href %20 triggers quality retry and returns clean retry",
+        out_r8_href_retry,
+        '<a href="/a%20b%20c">Hola mundo</a>',
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Href %20 performed 2 HTTP calls (initial + retry)",
+        len(vm.http_calls),
+        2,
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Href %20 retry UTF8 langs",
+        (s_href_retry, d_href_retry),
+        ("UTF8", "UTF8"),
+    )
+
     # Ensure every opened HTTP handle was closed
     unclosed = [r.url for r in vm.http_calls if not r.closed]
     suite.check("PartB-HTTP", "All opened HTTP handles closed", len(unclosed) == 0, f"unclosed={unclosed}")
