@@ -2341,8 +2341,12 @@ string DecodeCommonUrlEscapes(string text)
 	text.replace("%3a", ":");
 	text.replace("%3B", ";");
 	text.replace("%3b", ";");
+	text.replace("%3C", "<");
+	text.replace("%3c", "<");
 	text.replace("%3D", "=");
 	text.replace("%3d", "=");
+	text.replace("%3E", ">");
+	text.replace("%3e", ">");
 	text.replace("%3F", "?");
 	text.replace("%3f", "?");
 	text.replace("%40", "@");
@@ -3621,7 +3625,12 @@ bool IsLikelyUrlEncodedOutput(string text, string originalText)
 	if (d6 > 0) newCommonOther += d6;
 	int d7 = CountLeftAdjacentEscape(textLower, "%27") - CountLeftAdjacentEscape(origLower, "%27");
 	if (d7 > 0) newCommonOther += d7;
+	int d8 = CountSubstr(textLower, "%3c") - CountSubstr(origLower, "%3c");
+	if (d8 > 0) newCommonOther += d8;
+	int d9 = CountSubstr(textLower, "%3e") - CountSubstr(origLower, "%3e");
+	if (d9 > 0) newCommonOther += d9;
 
+	if (d8 > 0 && d9 > 0) return true;
 	if (newSpace >= 1 && newCommonOther >= 1) return true;
 	if (hasNoSpace && newCommonOther >= 2) return true;
 
@@ -3669,7 +3678,7 @@ int FindHereIsWrapperEnd(string text, string dstLang, string originalText)
 		header.find("caption") >= 0 ||
 		(!suppressOutput && header.find("output") >= 0);
 
-	if (!hasWrapperWord && !dstLang.empty())
+	if (!hasWrapperWord && !suppressOutput && !dstLang.empty())
 	{
 		string lowerDst = TrimWhitespace(ToAsciiLower(dstLang));
 		if (!lowerDst.empty() && (header == lowerDst || header == "the " + lowerDst || header == "your " + lowerDst))
@@ -3781,8 +3790,8 @@ string StripInstructionalPrefix(string text, string dstLang, string originalText
 	bool suppressColonLabels = IsEnglishColonSafeguard(dstLang, originalText);
 
 	int stripLen = 0;
-	if (lower.find("translated subtitle:") == 0) stripLen = 20;
-	else if (lower.find("translated text:") == 0) stripLen = 16;
+	if (!suppressColonLabels && lower.find("translated subtitle:") == 0) stripLen = 20;
+	else if (!suppressColonLabels && lower.find("translated text:") == 0) stripLen = 16;
 	else if (!suppressColonLabels && lower.find("translation:") == 0) stripLen = 12;
 	else if (!suppressColonLabels && lower.find("output:") == 0) stripLen = 7;
 
@@ -3800,6 +3809,7 @@ string CleanTranslatedText(string ret, string dstLang = "", string originalText 
 	if (IsLikelyUrlEncodedOutput(ret, originalText))
 	{
 		ret = DecodeCommonUrlEscapesOutsideUrls(ret);
+		ret = StripThinkBlocks(ret);
 	}
 	ret = ReplaceAllCaseInsensitive(ret, "<br>", "\n");
 	ret = ReplaceAllCaseInsensitive(ret, "<br/>", "\n");
@@ -3844,7 +3854,7 @@ bool HasInstructionalWrapper(string text, string dstLang = "", string originalTe
 	bool suppressColonLabels = IsEnglishColonSafeguard(dstLang, originalText);
 
 	if (FindHereIsWrapperEnd(probe, dstLang, originalText) > 0) return true;
-	if (lower.find("translated text:") == 0 || lower.find("translated subtitle:") == 0) return true;
+	if (!suppressColonLabels && (lower.find("translated text:") == 0 || lower.find("translated subtitle:") == 0)) return true;
 	if (!suppressColonLabels && (lower.find("translation:") == 0 || lower.find("output:") == 0)) return true;
 	if (probe.find("```") >= 0) return true;
 	return false;

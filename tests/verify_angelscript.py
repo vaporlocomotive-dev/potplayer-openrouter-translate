@@ -4748,6 +4748,145 @@ def run_part_b(suite: Suite, program: Program) -> None:
             fenced,
         )
 
+    # ------------------------------------------------------------------
+    # Round 8.3 (R8.3) regression tests
+    # ------------------------------------------------------------------
+
+    # 1. R8.3-EncodedThink: URL-encoded <think>/<thought> blocks decoded and stripped/rejected
+    out_r83_enc1, s_r83_enc1, d_r83_enc1 = run_translate(
+        vm,
+        "Hello world",
+        "Japanese",
+        "English",
+        [(200, make_chat_json("%3Cthink%3Ereason%3C%2Fthink%3EHello%20world"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-EncodedThink",
+        "Translate strips URL-encoded think block with %20",
+        out_r83_enc1,
+        "Hello world",
+    )
+    suite.eq("R8.3-EncodedThink", "Encoded think with %20 UTF8 langs", (s_r83_enc1, d_r83_enc1), ("UTF8", "UTF8"))
+
+    out_r83_enc2, s_r83_enc2, d_r83_enc2 = run_translate(
+        vm,
+        "こんにちは世界",
+        "Japanese",
+        "English",
+        [(200, make_chat_json("%3Cthink%3Ereason%3C%2Fthink%3EHello world"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-EncodedThink",
+        "Translate strips URL-encoded think block with normal spaces",
+        out_r83_enc2,
+        "Hello world",
+    )
+    suite.eq("R8.3-EncodedThink", "Encoded think with normal spaces UTF8 langs", (s_r83_enc2, d_r83_enc2), ("UTF8", "UTF8"))
+
+    out_r83_unclosed, _, _ = run_translate(
+        vm,
+        "こんにちは世界",
+        "Japanese",
+        "English",
+        [(200, make_chat_json("%3Cthink%3Eunclosed%20Hello%20world"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-EncodedThink",
+        "Translate rejects unclosed URL-encoded think block",
+        out_r83_unclosed,
+        "",
+    )
+    suite.eq(
+        "R8.3-EncodedThink",
+        "Rejected unclosed URL-encoded think block sets format error",
+        vm.get_global("last_error"),
+        "Model output failed subtitle format validation.",
+    )
+
+    r83_url_orig = "See https://example.com/?q=%3Ca%3E and go"
+    r83_url_raw = "See https://example.com/?q=%3Ca%3E and%20go"
+    out_r83_url, s_r83_url, d_r83_url = run_translate(
+        vm,
+        r83_url_orig,
+        "French",
+        "English",
+        [(200, make_chat_json(r83_url_raw))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-EncodedThink",
+        "Translate preserves %3C/%3E inside literal URL while decoding outside",
+        out_r83_url,
+        r83_url_orig,
+    )
+    suite.eq("R8.3-EncodedThink", "URL %3C/%3E preserve UTF8 langs", (s_r83_url, d_r83_url), ("UTF8", "UTF8"))
+
+    # 2. R8.3-ColonSafeguard: consistent IsEnglishColonSafeguard for English colons
+    out_r83_col1, s_r83_col1, d_r83_col1 = run_translate(
+        vm,
+        "翻译文本：你好",
+        "Chinese",
+        "English",
+        [(200, make_chat_json("Translated text: Hello"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-ColonSafeguard",
+        "Preserves 'Translated text: Hello' when source has fullwidth colon",
+        out_r83_col1,
+        "Translated text: Hello",
+    )
+    suite.eq("R8.3-ColonSafeguard", "Translated text safeguard UTF8 langs", (s_r83_col1, d_r83_col1), ("UTF8", "UTF8"))
+
+    out_r83_col2, s_r83_col2, d_r83_col2 = run_translate(
+        vm,
+        "这里是英文：你好",
+        "Chinese",
+        "English",
+        [(200, make_chat_json("Here is the English: Hello"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-ColonSafeguard",
+        "Preserves 'Here is the English: Hello' when source has fullwidth colon",
+        out_r83_col2,
+        "Here is the English: Hello",
+    )
+    suite.eq("R8.3-ColonSafeguard", "Here is the English safeguard UTF8 langs", (s_r83_col2, d_r83_col2), ("UTF8", "UTF8"))
+
+    out_r83_ctrl1, _, _ = run_translate(
+        vm,
+        "你好",
+        "Chinese",
+        "English",
+        [(200, make_chat_json("Translated text: Hello"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-ColonSafeguard",
+        "Still strips 'Translated text: Hello' when source has no colon",
+        out_r83_ctrl1,
+        "Hello",
+    )
+
+    out_r83_ctrl2, _, _ = run_translate(
+        vm,
+        "你好",
+        "Chinese",
+        "English",
+        [(200, make_chat_json("Here is the English: Hello"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-ColonSafeguard",
+        "Still strips 'Here is the English: Hello' when source has no colon",
+        out_r83_ctrl2,
+        "Hello",
+    )
+
     # Ensure every opened HTTP handle was closed
     unclosed = [r.url for r in vm.http_calls if not r.closed]
     suite.check("PartB-HTTP", "All opened HTTP handles closed", len(unclosed) == 0, f"unclosed={unclosed}")
