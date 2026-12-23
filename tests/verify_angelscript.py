@@ -4630,6 +4630,124 @@ def run_part_b(suite: Suite, program: Program) -> None:
         f"actual={out_sse_ml!r}",
     )
 
+    # ------------------------------------------------------------------
+    # Round 8.2 (R8.2) regression tests
+    # ------------------------------------------------------------------
+
+    # 1. R8.2-UrlPreserve: preserve %20/%26 inside http(s):// URLs while decoding outside URLs
+    r82_url_orig = "Visit https://example.com/my%20file.pdf?a=1%26b=2 and tomorrow"
+    r82_url_raw = "Visitez https://example.com/my%20file.pdf?a=1%26b=2 et%20demain"
+    r82_url_expected = "Visitez https://example.com/my%20file.pdf?a=1%26b=2 et demain"
+    vm.reset()
+    r82_url_cleaned = vm.call_func("CleanTranslatedText", r82_url_raw, "French", r82_url_orig)
+    suite.eq(
+        "R8.2-UrlPreserve",
+        "CleanTranslatedText preserves %20/%26 in URL and decodes outside URL",
+        r82_url_cleaned,
+        r82_url_expected,
+    )
+    out_r82_url, s_r82_url, d_r82_url = run_translate(
+        vm,
+        r82_url_orig,
+        "English",
+        "French",
+        [(200, make_chat_json(r82_url_raw))],
+        enable_retry=True,
+        max_retries=1,
+    )
+    suite.eq(
+        "R8.2-UrlPreserve",
+        "Translate preserves %20/%26 in URL and decodes outside URL",
+        out_r82_url,
+        r82_url_expected,
+    )
+    suite.eq("R8.2-UrlPreserve", "Translate UTF8 langs", (s_r82_url, d_r82_url), ("UTF8", "UTF8"))
+
+    # 2. R8.2-WinPath: delimiter and preceding \N handling for Windows drive and UNC paths
+    r82_winpath_cases = [
+        r"path=C:\NewFolder",
+        r'path="C:\NewFolder"',
+        r"file:C:\NewFolder",
+        r"file://C:\New",
+        r"Hello,C:\NewFolder",
+        r"dir=\\srv\New",
+        r"a;\\srv\New",
+    ]
+    for wp in r82_winpath_cases:
+        wp_req, wp_parts, wp_toks, wp_ov = call_protect(wp)
+        suite.check(
+            "R8.2-WinPath",
+            f"ProtectMarkup leaves path intact: {wp}",
+            wp_ov is False and wp_parts == [] and wp_toks == [] and wp_req == wp,
+            f"req={wp_req!r}, parts={wp_parts!r}, toks={wp_toks!r}",
+        )
+
+    for wp_nl, wp_nl_expected in [
+        (r"a\NC:\NewFolder", r"a__POT_TAG_A__C:\NewFolder"),
+        (r"a\N\\srv\New", r"a__POT_TAG_A__\\srv\New"),
+    ]:
+        wp_req, wp_parts, wp_toks, wp_ov = call_protect(wp_nl)
+        suite.check(
+            "R8.2-WinPath",
+            f"ProtectMarkup protects only preceding \\N: {wp_nl}",
+            wp_ov is False
+            and wp_parts == [r"\N"]
+            and wp_toks == ["__POT_TAG_A__"]
+            and wp_req == wp_nl_expected,
+            f"req={wp_req!r}, parts={wp_parts!r}, toks={wp_toks!r}",
+        )
+
+    # 3. R8.2-TokenCaseCollision: case-insensitive __POT_TAG_*__ collision avoidance
+    r82_coll_in = "Say __pot_tag_a__ <i>hi</i>"
+    vm.reset()
+    coll_parts_box = VarBox(ASArray())
+    coll_toks_box = VarBox(ASArray())
+    coll_ov_box = VarBox(False)
+    coll_req = vm.call_func("ProtectMarkup", r82_coll_in, coll_parts_box, coll_toks_box, coll_ov_box)
+    coll_parts = [x.to_str() for x in coll_parts_box.val.items]
+    coll_toks = [x.to_str() for x in coll_toks_box.val.items]
+    suite.check(
+        "R8.2-TokenCaseCollision",
+        "ProtectMarkup skips __POT_TAG_A__ on lowercase __pot_tag_a__ collision",
+        coll_ov_box.val is False
+        and coll_parts == ["<i>", "</i>"]
+        and coll_toks == ["__POT_TAG_B__", "__POT_TAG_C__"]
+        and coll_req == "Say __pot_tag_a__ __POT_TAG_B__hi__POT_TAG_C__",
+        f"req={coll_req!r}, parts={coll_parts!r}, toks={coll_toks!r}",
+    )
+    coll_restored = vm.call_func("RestoreMarkup", coll_req, coll_parts_box, coll_toks_box)
+    suite.eq(
+        "R8.2-TokenCaseCollision",
+        "RestoreMarkup roundtrips cleanly with lowercase __pot_tag_a__",
+        coll_restored,
+        r82_coll_in,
+    )
+
+    # 4. R8.2-FenceLangs: unwrap newly added LangTable ISO codes, reject code languages
+    for lang_tag, dst_lang, sample in [
+        ("sv", "Swedish", "Hej världen"),
+        ("pt-br", "Brazilian Portuguese", "Olá mundo"),
+        ("cs", "Czech", "Ahoj světe"),
+    ]:
+        fenced = f"```{lang_tag}\n{sample}\n```"
+        suite.eq(
+            "R8.2-FenceLangs",
+            f"StripMarkdownCodeFence unwraps {lang_tag} ({dst_lang})",
+            vm.call_func("StripMarkdownCodeFence", fenced, ""),
+            sample,
+        )
+    for code_tag, sample in [
+        ("python", "print('hi')"),
+        ("json", '{"a": 1}'),
+    ]:
+        fenced = f"```{code_tag}\n{sample}\n```"
+        suite.eq(
+            "R8.2-FenceLangs",
+            f"StripMarkdownCodeFence keeps {code_tag} fence intact",
+            vm.call_func("StripMarkdownCodeFence", fenced, ""),
+            fenced,
+        )
+
     # Ensure every opened HTTP handle was closed
     unclosed = [r.url for r in vm.http_calls if not r.closed]
     suite.check("PartB-HTTP", "All opened HTTP handles closed", len(unclosed) == 0, f"unclosed={unclosed}")

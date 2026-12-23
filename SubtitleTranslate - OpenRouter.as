@@ -1937,7 +1937,8 @@ bool IsWindowsPathToken(string tok)
 	while (start < len)
 	{
 		string ch = tok.substr(start, 1);
-		if (ch == "\"" || ch == "'" || ch == "(" || ch == "[" || ch == "{" || ch == "<") start++;
+		if (ch == "\"" || ch == "'" || ch == "(" || ch == "[" || ch == "{" || ch == "<" ||
+			ch == "=" || ch == "," || ch == ";" || ch == "/" || ch == ":") start++;
 		else break;
 	}
 	int rem = len - start;
@@ -1957,7 +1958,14 @@ bool IsWindowsPathTokenSpan(string text, int slashPos, int &out tokEnd)
 	while (tokStart > 0)
 	{
 		string ch = text.substr(tokStart - 1, 1);
-		if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") break;
+		if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n" ||
+			ch == "=" || ch == "," || ch == ";" || ch == "/" ||
+			ch == "\"" || ch == "'" || ch == "(" || ch == "[" || ch == "{" || ch == "<")
+		{
+			break;
+		}
+		if (ch == ":" && tokStart != slashPos) break;
+		if (ch == "N" && tokStart >= 2 && text.substr(tokStart - 2, 1) == "\\") break;
 		tokStart--;
 	}
 	tokEnd = slashPos + 2;
@@ -2025,6 +2033,7 @@ string ProtectMarkup(string text, array<string> &inout protectedParts, array<str
 	int len = text.length();
 	int nextTokenIdx = 0;
 	int tokenCount = ProtectionTokens.size();
+	string lowerText = ToAsciiLower(text);
 	bool hasAssOverride = text.find("{\\") >= 0;
 	int htmlStart = -2;
 	int assStart = -2;
@@ -2073,7 +2082,7 @@ string ProtectMarkup(string text, array<string> &inout protectedParts, array<str
 			continue;
 		}
 
-		while (nextTokenIdx < tokenCount && text.find(ProtectionTokens[nextTokenIdx]) >= 0)
+		while (nextTokenIdx < tokenCount && lowerText.find(ToAsciiLower(ProtectionTokens[nextTokenIdx])) >= 0)
 		{
 			nextTokenIdx++;
 		}
@@ -3268,6 +3277,46 @@ string StripHttpUrls(string text)
 	return ret;
 }
 
+string DecodeCommonUrlEscapesOutsideUrls(string text)
+{
+	string lower = ToAsciiLower(text);
+	string ret = "";
+	int pos = 0;
+	int len = text.length();
+
+	while (pos < len)
+	{
+		int httpIdx = lower.find("http://", pos);
+		int httpsIdx = lower.find("https://", pos);
+		int urlStart = -1;
+		if (httpIdx >= 0) urlStart = httpIdx;
+		if (httpsIdx >= 0 && (urlStart < 0 || httpsIdx < urlStart)) urlStart = httpsIdx;
+
+		if (urlStart < 0)
+		{
+			ret += DecodeCommonUrlEscapes(text.substr(pos));
+			break;
+		}
+
+		if (urlStart > pos)
+		{
+			ret += DecodeCommonUrlEscapes(text.substr(pos, urlStart - pos));
+		}
+
+		int urlEnd = urlStart;
+		while (urlEnd < len)
+		{
+			string ch = text.substr(urlEnd, 1);
+			if (IsAsciiWhitespace(ch) || ch == ")" || ch == "]" || ch == ">" || ch == "\"" || ch == "'") break;
+			urlEnd++;
+		}
+		ret += text.substr(urlStart, urlEnd - urlStart);
+		pos = urlEnd;
+	}
+
+	return ret;
+}
+
 int CountSubstr(string haystack, string needle)
 {
 	if (haystack.empty() || needle.empty()) return 0;
@@ -3649,9 +3698,17 @@ bool IsAllowedCodeFenceLanguage(string info, string dstLang)
 
 	if (tag == "ko" || tag == "en" || tag == "ja" || tag == "zh" ||
 		tag == "zh-cn" || tag == "zh-tw" || tag == "es" || tag == "fr" ||
-		tag == "de" || tag == "it" || tag == "pt" || tag == "ru" ||
-		tag == "ar" || tag == "tr" || tag == "vi" || tag == "th" ||
-		tag == "id" || tag == "pl" || tag == "nl" || tag == "uk" || tag == "hi")
+		tag == "de" || tag == "it" || tag == "pt" || tag == "pt-br" ||
+		tag == "ru" || tag == "ar" || tag == "tr" || tag == "vi" ||
+		tag == "th" || tag == "id" || tag == "pl" || tag == "nl" ||
+		tag == "uk" || tag == "hi" || tag == "sv" || tag == "cs" ||
+		tag == "da" || tag == "fi" || tag == "el" || tag == "he" ||
+		tag == "hu" || tag == "no" || tag == "nb" || tag == "ro" ||
+		tag == "fa" || tag == "bg" || tag == "hr" || tag == "sk" ||
+		tag == "sl" || tag == "sr" || tag == "ca" || tag == "et" ||
+		tag == "lv" || tag == "lt" || tag == "is" || tag == "ga" ||
+		tag == "cy" || tag == "ms" || tag == "bn" || tag == "ta" ||
+		tag == "ur")
 	{
 		return true;
 	}
@@ -3742,7 +3799,7 @@ string CleanTranslatedText(string ret, string dstLang = "", string originalText 
 	ret = StripThinkBlocks(ret);
 	if (IsLikelyUrlEncodedOutput(ret, originalText))
 	{
-		ret = DecodeCommonUrlEscapes(ret);
+		ret = DecodeCommonUrlEscapesOutsideUrls(ret);
 	}
 	ret = ReplaceAllCaseInsensitive(ret, "<br>", "\n");
 	ret = ReplaceAllCaseInsensitive(ret, "<br/>", "\n");
