@@ -1328,6 +1328,36 @@ try {
 		Add-Result "R9-ReadOnlyBackup" "Post-replace rollback preserves ReadOnly attribute on both backup and restored destination" $r9RoRbOk ("exit=$($r9RoRbResult.ExitCode), destRo=$r9RoRbDestRo, bakRo=$r9RoRbBakRo, logError=$r9RoRbLogError, out=$($r9RoRbResult.Combined)")
 	}
 
+	# Custom multi-letter FileSystem PSDrive for build_release.ps1 -OutputDir
+	$r9BuildDrvRoot = New-D1Dest
+	$r9BuildDrvRootLiteral = $r9BuildDrvRoot.Replace("'", "''")
+	$r9BuildDrvPrelude = "New-PSDrive -Name AuditDrv -PSProvider FileSystem -Root '$r9BuildDrvRootLiteral' -Scope Global | Out-Null"
+	try {
+		$r9BuildDrvZip = Join-Path -Path $r9BuildDrvRoot -ChildPath "out\potplayer-openrouter-translate.zip"
+		$r9BuildDrvOkResult = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{
+			OutputDir = "AuditDrv:\out"
+		} -Prelude $r9BuildDrvPrelude
+		$r9BuildDrvZipExists = Test-Path -LiteralPath $r9BuildDrvZip -PathType Leaf
+		Add-Result "R9-BuildPSDrive" "Build succeeds with multi-letter custom FileSystem PSDrive AuditDrv:\out and creates zip in backing directory" (
+			($r9BuildDrvOkResult.ExitCode -eq 0) -and $r9BuildDrvZipExists
+		) ("exit=$($r9BuildDrvOkResult.ExitCode), zipExists=$r9BuildDrvZipExists, out=$($r9BuildDrvOkResult.Combined)")
+
+		$r9BuildDrvAdsResult = Invoke-ScriptIsolated -ScriptPath $BuildScript -Params @{
+			OutputDir = "AuditDrv:\out:ads"
+		} -Prelude $r9BuildDrvPrelude
+		$r9BuildDrvAdsText = ConvertTo-PlainResultText -Text $r9BuildDrvAdsResult.Combined
+		$r9BuildDrvAdsRejected = ($r9BuildDrvAdsResult.ExitCode -ne 0) -and ($r9BuildDrvAdsText -match "mustnotcontaincolonsoutsideadriveprefix|alternatedatastream")
+		Add-Result "R9-BuildPSDrive" "Build still rejects NTFS ADS path AuditDrv:\out:ads on multi-letter FileSystem PSDrive" $r9BuildDrvAdsRejected (
+			"exit=$($r9BuildDrvAdsResult.ExitCode), out=$($r9BuildDrvAdsResult.Combined)"
+		)
+	}
+	finally {
+		if ($null -ne (Get-PSDrive -Name "AuditDrv" -ErrorAction SilentlyContinue)) {
+			Remove-PSDrive -Name "AuditDrv" -Force -ErrorAction SilentlyContinue
+		}
+		Remove-TempTreeSafe -RootPath $r9BuildDrvRoot
+	}
+
 	# Verify repo remained untouched
 	$repoClean = ((Test-Path -LiteralPath (Join-Path $RepoDir "dist")) -eq $RepoDistExisted) -and ((Test-Path -LiteralPath (Join-Path $RepoDir "install_openrouter_translator.log")) -eq $RepoLogExisted)
 	Add-Result "Hygiene" "Repository dist/ and install_openrouter_translator.log untouched" $repoClean "repo state changed during verification"

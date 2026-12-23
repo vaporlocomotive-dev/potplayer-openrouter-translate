@@ -62,8 +62,23 @@ function Assert-SafePathSyntax {
 	}
 
 	$colonSearchStart = 0
-	if ($Candidate -match '^[A-Za-z]:') {
-		$colonSearchStart = 2
+	if ($Candidate -match '^([A-Za-z0-9_.-]+):(.*)$') {
+		$driveName = $Matches[1]
+		if ($driveName -match '^[A-Za-z]$') {
+			$colonSearchStart = 2
+		}
+		else {
+			$psDrive = $null
+			try {
+				$psDrive = $ExecutionContext.SessionState.Drive.Get($driveName)
+			}
+			catch {
+				$psDrive = $null
+			}
+			if ($null -ne $psDrive -and $null -ne $psDrive.Provider -and $psDrive.Provider.Name -eq "FileSystem") {
+				$colonSearchStart = $driveName.Length + 1
+			}
+		}
 	}
 	if ($Candidate.IndexOf(':', $colonSearchStart) -ge 0) {
 		throw "$Name must not contain colons outside a drive prefix (NTFS alternate data streams are not allowed): $OriginalPath"
@@ -75,8 +90,8 @@ function Assert-SafePathSyntax {
 		if ([string]::IsNullOrEmpty($segment)) {
 			continue
 		}
-		if ($i -eq 0 -and $segment -match '^[A-Za-z]:(.*)$') {
-			$segment = $Matches[1]
+		if ($i -eq 0 -and $colonSearchStart -gt 0 -and $segment.Length -ge $colonSearchStart) {
+			$segment = $segment.Substring($colonSearchStart)
 			if ([string]::IsNullOrEmpty($segment)) {
 				continue
 			}
