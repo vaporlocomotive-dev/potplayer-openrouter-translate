@@ -5062,6 +5062,103 @@ def run_part_b(suite: Suite, program: Program) -> None:
             red1,
         )
 
+    # ------------------------------------------------------------------
+    # Round 8.5 (R8.5) regression tests
+    # ------------------------------------------------------------------
+
+    # 1. R8.5-WinPathTokEnd: stop tokEnd at markup/field delimiters so trailing \N is protected
+    for wp_html, wp_parts_exp, wp_req_exp in [
+        (
+            r"<b>C:\New</b>Hello\NWorld",
+            ["<b>", "</b>", r"\N"],
+            r"__POT_TAG_A__C:\New__POT_TAG_B__Hello__POT_TAG_C__World",
+        ),
+        (
+            r"<b>C:\New</b>\Next",
+            ["<b>", "</b>", r"\N"],
+            r"__POT_TAG_A__C:\New__POT_TAG_B____POT_TAG_C__ext",
+        ),
+        (
+            r"<i>C:\New</i>\Next",
+            ["<i>", "</i>", r"\N"],
+            r"__POT_TAG_A__C:\New__POT_TAG_B____POT_TAG_C__ext",
+        ),
+    ]:
+        wp_req, wp_parts, wp_toks, wp_ov = call_protect(wp_html)
+        suite.check(
+            "R8.5-WinPathTokEnd",
+            f"ProtectMarkup protects trailing \\N without splitting C:\\New: {wp_html}",
+            wp_ov is False and wp_parts == wp_parts_exp and wp_req == wp_req_exp,
+            f"req={wp_req!r}, parts={wp_parts!r}, toks={wp_toks!r}",
+        )
+
+    # 2. R8.5-RedactOddBackslash: odd bsCount >= 3 non-quote escapes in escaped-quote values
+    r85_redact_cases = [
+        (r'{"error":"api_key=\"sk-123\\\tdef\""}', r'{"error":"api_key=\"[REDACTED]\""}'),
+        (r'{"error":"api_key=\"sk-123\\\u0020def\""}', r'{"error":"api_key=\"[REDACTED]\""}'),
+        (r'{"error":"Bearer \"sk-123\\\u0020def\""}', r'{"error":"Bearer \"[REDACTED]\""}'),
+    ]
+    for inp, expected_red in r85_redact_cases:
+        vm.reset()
+        red1 = vm.call_func("RedactSecrets", inp)
+        red2 = vm.call_func("RedactSecrets", red1)
+        suite.eq(
+            "R8.5-RedactOddBackslash",
+            f"Redacts odd-backslash escaped value cleanly: {inp}",
+            red1,
+            expected_red,
+        )
+        suite.eq(
+            "R8.5-RedactOddBackslash",
+            f"Idempotent redaction: {inp}",
+            red2,
+            red1,
+        )
+
+    # 3. R8.5-UrlPathEscapes: preserve path/query escapes & recognize %3a/%3d URL starts
+    vm.reset()
+    suite.eq(
+        "R8.5-UrlPathEscapes",
+        "Preserves %27 and %20 inside URL path",
+        vm.call_func("DecodeCommonUrlEscapesOutsideUrls", "https://example.com/it%27s%20ok"),
+        "https://example.com/it%27s%20ok",
+    )
+    vm.reset()
+    suite.eq(
+        "R8.5-UrlPathEscapes",
+        "Preserves %29%20b inside URL path when no unclosed '(' precedes URL",
+        vm.call_func("IsLikelyUrlEncodedOutput", "Link: https://example.com/a%29%20b", "Link"),
+        False,
+    )
+    vm.reset()
+    suite.eq(
+        "R8.5-UrlPathEscapes",
+        "Preserves %5d%20b inside URL path when no unclosed '[' precedes URL",
+        vm.call_func("IsLikelyUrlEncodedOutput", "Link: https://example.com/a%5d%20b", "Link"),
+        False,
+    )
+    vm.reset()
+    suite.eq(
+        "R8.5-UrlPathEscapes",
+        "Recognizes URL start after %3D",
+        vm.call_func("IsLikelyUrlEncodedOutput", "url%3Dhttp://example.com/a%20b", "check"),
+        False,
+    )
+    vm.reset()
+    suite.eq(
+        "R8.5-UrlPathEscapes",
+        "Recognizes URL start after %3A",
+        vm.call_func("IsLikelyUrlEncodedOutput", "see%3Ahttps://example.com/a%20b", "check"),
+        False,
+    )
+    vm.reset()
+    suite.eq(
+        "R8.5-UrlPathEscapes",
+        "Still stops at %29 when unclosed '(' precedes URL",
+        vm.call_func("DecodeCommonUrlEscapesOutsideUrls", "(see%20https://a.com/foo%29%20bar"),
+        "(see https://a.com/foo) bar",
+    )
+
     # Ensure every opened HTTP handle was closed
     unclosed = [r.url for r in vm.http_calls if not r.closed]
     suite.check("PartB-HTTP", "All opened HTTP handles closed", len(unclosed) == 0, f"unclosed={unclosed}")

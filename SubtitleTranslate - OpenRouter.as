@@ -1202,12 +1202,12 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 							valueEnd += bsCount;
 							continue;
 						}
-						if (bsCount == 1 && afterBs < len)
+						if (bsCount % 2 == 1 && afterBs < len)
 						{
 							string afterCh = text.substr(afterBs, 1);
-							if (text.substr(valueEnd, 2) != valQuote && afterCh != "\r" && afterCh != "\n")
+							if (text.substr(valueEnd, bsCount + 1) != valQuote && afterCh != "\r" && afterCh != "\n")
 							{
-								valueEnd += 2;
+								valueEnd += bsCount + 1;
 								continue;
 							}
 						}
@@ -1558,12 +1558,12 @@ string RedactKeyValue(string text, string keyLower, string sep, bool requireQuot
 							valueEnd += bsCount;
 							continue;
 						}
-						if (bsCount == 1 && afterBs < len)
+						if (bsCount % 2 == 1 && afterBs < len)
 						{
 							string afterCh = text.substr(afterBs, 1);
-							if (text.substr(valueEnd, 2) != valQuote && afterCh != "\r" && afterCh != "\n")
+							if (text.substr(valueEnd, bsCount + 1) != valQuote && afterCh != "\r" && afterCh != "\n")
 							{
-								valueEnd += 2;
+								valueEnd += bsCount + 1;
 								continue;
 							}
 						}
@@ -1995,7 +1995,12 @@ bool IsWindowsPathTokenSpan(string text, int slashPos, int &out tokEnd)
 	while (tokEnd < len)
 	{
 		string ch = text.substr(tokEnd, 1);
-		if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") break;
+		if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n" ||
+			ch == "<" || ch == ">" || ch == "," || ch == ";" || ch == "=" ||
+			ch == "\"" || ch == "'" || ch == "(" || ch == "[" || ch == "{")
+		{
+			break;
+		}
 		tokEnd++;
 	}
 	string tok = text.substr(tokStart, tokEnd - tokStart);
@@ -3277,8 +3282,8 @@ bool IsHttpUrlStartBoundary(string lower, int urlStart)
 		string esc = lower.substr(urlStart - 3, 3);
 		if (esc == "%20" || esc == "%09" || esc == "%0a" || esc == "%0d" ||
 			esc == "%22" || esc == "%27" || esc == "%28" || esc == "%29" ||
-			esc == "%3c" || esc == "%3e" || esc == "%5b" || esc == "%5d" ||
-			esc == "%2c" || esc == "%3b")
+			esc == "%3a" || esc == "%3c" || esc == "%3d" || esc == "%3e" ||
+			esc == "%5b" || esc == "%5d" || esc == "%2c" || esc == "%3b")
 		{
 			return true;
 		}
@@ -3334,9 +3339,27 @@ int FindHttpUrlEnd(string text, string lower, int urlStart)
 		if (ch == "%" && urlEnd + 3 <= len)
 		{
 			string esc = lower.substr(urlEnd, 3);
-			if (esc == "%0a" || esc == "%0d" || esc == "%22" || esc == "%27" || esc == "%29" || esc == "%5d")
+			if (esc == "%0a" || esc == "%0d")
 			{
 				break;
+			}
+			if ((esc == "%22" || esc == "%27") && !hasPathOrQuery)
+			{
+				break;
+			}
+			if (esc == "%29" || esc == "%5d")
+			{
+				if (!hasPathOrQuery) break;
+				int unclosed = 0;
+				string openCh = (esc == "%29") ? "(" : "[";
+				string closeCh = (esc == "%29") ? ")" : "]";
+				for (int i = 0; i < urlStart; i++)
+				{
+					string pch = text.substr(i, 1);
+					if (pch == openCh) unclosed++;
+					else if (pch == closeCh && unclosed > 0) unclosed--;
+				}
+				if (unclosed > 0) break;
 			}
 			if ((esc == "%3c" || esc == "%3e") && !hasPathOrQuery)
 			{
