@@ -4166,6 +4166,48 @@ def run_part_b(suite: Suite, program: Program) -> None:
             'Authorization: Token token = "[REDACTED]"',
             ["my", "secret"],
         ),
+        (
+            "bare Bearer padded token followed by double-quoted text",
+            'Bearer dXNlcjpwYXNz= "next"',
+            'Bearer [REDACTED] "next"',
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "bare Bearer padded token followed by single-quoted text",
+            "Bearer dXNlcjpwYXNz= 'next'",
+            "Bearer [REDACTED] 'next'",
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "bare Bearer padded token followed by tab and quoted text",
+            'Bearer dXNlcjpwYXNz=\t"next"',
+            'Bearer [REDACTED]\t"next"',
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "bare Bearer padded token followed by multi-word quoted text",
+            'Bearer ABCDEFGH1234= "rejected request"',
+            'Bearer [REDACTED] "rejected request"',
+            ["ABCDEFGH1234"],
+        ),
+        (
+            "Authorization Bearer padded token followed by quoted text",
+            'Authorization: Bearer dXNlcjpwYXNz= "next"',
+            'Authorization: Bearer [REDACTED] "next"',
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "Authorization Token padded token followed by quoted text",
+            'Authorization: Token dXNlcjpwYXNz= "next"',
+            'Authorization: Token [REDACTED] "next"',
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "JSON Bearer padded token followed by escaped quoted text",
+            r'{"msg": "Bearer dXNlcjpwYXNz= \"next\""}',
+            r'{"msg": "Bearer [REDACTED] \"next\""}',
+            ["dXNlcjpwYXNz"],
+        ),
     ]
     for label, inp, expected, forbidden in r64_bearer_cases:
         vm.reset()

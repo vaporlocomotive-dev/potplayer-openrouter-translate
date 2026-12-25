@@ -888,6 +888,13 @@ bool TryParseQuotedParam(string text, int valueStart, string valQuote, string ke
 	string paramKeyLower = ToAsciiLower(text.substr(valueStart, nameEnd - valueStart));
 	bool knownParamName = IsBearerParamName(paramKeyLower);
 
+	// Do not treat "<padded-token>= \"next\"" (no whitespace before '=', whitespace after '=')
+	// as a key=value parameter unless the key is a known Bearer parameter name.
+	if (!knownParamName && eqPos == nameEnd && quotePos > eqPos + 1)
+	{
+		return false;
+	}
+
 	int candidateStart = quotePos + innerQuote.length();
 	int candidateEnd = candidateStart;
 	if (candidateStart + mask.length() <= len && text.substr(candidateStart, mask.length()) == mask)
