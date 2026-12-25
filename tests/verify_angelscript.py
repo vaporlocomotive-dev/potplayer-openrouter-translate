@@ -4727,7 +4727,6 @@ def run_part_b(suite: Suite, program: Program) -> None:
     for lang_tag, dst_lang, sample in [
         ("sv", "Swedish", "Hej världen"),
         ("pt-br", "Brazilian Portuguese", "Olá mundo"),
-        ("cs", "Czech", "Ahoj světe"),
     ]:
         fenced = f"```{lang_tag}\n{sample}\n```"
         suite.eq(
@@ -4739,6 +4738,8 @@ def run_part_b(suite: Suite, program: Program) -> None:
     for code_tag, sample in [
         ("python", "print('hi')"),
         ("json", '{"a": 1}'),
+        ("cs", 'Console.WriteLine("hi");'),
+        ("CS", "var x = 1;"),
     ]:
         fenced = f"```{code_tag}\n{sample}\n```"
         suite.eq(
@@ -4747,6 +4748,25 @@ def run_part_b(suite: Suite, program: Program) -> None:
             vm.call_func("StripMarkdownCodeFence", fenced, ""),
             fenced,
         )
+    cs_fence = '```cs\nConsole.WriteLine("hi");\n```'
+    suite.eq(
+        "R8.2-FenceLangs",
+        "StripMarkdownCodeFence keeps cs fence intact when dstLang is Czech",
+        vm.call_func("StripMarkdownCodeFence", cs_fence, "Czech"),
+        cs_fence,
+    )
+    suite.eq(
+        "R8.2-FenceLangs",
+        "HasInstructionalWrapper rejects unwrapped cs code fence",
+        vm.call_func("HasInstructionalWrapper", cs_fence, "Czech", "Hello"),
+        True,
+    )
+    suite.eq(
+        "R8.2-FenceLangs",
+        "StripMarkdownCodeFence still unwraps cs when dstLang is explicit 'cs'",
+        vm.call_func("StripMarkdownCodeFence", "```cs\nAhoj světe\n```", "cs"),
+        "Ahoj světe",
+    )
 
     # ------------------------------------------------------------------
     # Round 8.3 (R8.3) regression tests

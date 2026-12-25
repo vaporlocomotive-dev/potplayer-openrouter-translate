@@ -3853,7 +3853,7 @@ bool IsAllowedCodeFenceLanguage(string info, string dstLang)
 		tag == "de" || tag == "it" || tag == "pt" || tag == "pt-br" ||
 		tag == "ru" || tag == "ar" || tag == "tr" || tag == "vi" ||
 		tag == "th" || tag == "id" || tag == "pl" || tag == "nl" ||
-		tag == "uk" || tag == "hi" || tag == "sv" || tag == "cs" ||
+		tag == "uk" || tag == "hi" || tag == "sv" ||
 		tag == "da" || tag == "fi" || tag == "el" || tag == "he" ||
 		tag == "hu" || tag == "no" || tag == "nb" || tag == "ro" ||
 		tag == "fa" || tag == "bg" || tag == "hr" || tag == "sk" ||
