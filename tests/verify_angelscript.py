@@ -4405,6 +4405,834 @@ def run_part_b(suite: Suite, program: Program) -> None:
         out_r72_2 = vm.call_func("RedactSecrets", out_r72)
         suite.eq("R7.2-BearerRedaction-Idempotency", f"Idempotent: {label}", out_r72_2, out_r72)
 
+    # ------------------------------------------------------------------
+    # Round 8 (R8) regression tests
+    # ------------------------------------------------------------------
+    # 1. R8-QuotedRedaction: ordinary quoted & JSON-escaped quoted values with spaces/delimiters
+    r8_quoted_cases: List[Tuple[str, str, str]] = [
+        (
+            "R8: JSON password with spaces",
+            '{"password": "my secret pass"}',
+            '{"password": "[REDACTED]"}',
+        ),
+        (
+            "R8: JSON client_secret with semicolon",
+            '{"client_secret": "part1;part2"}',
+            '{"client_secret": "[REDACTED]"}',
+        ),
+        (
+            "R8: JSON api_key with comma",
+            '{"api_key": "abc,def"}',
+            '{"api_key": "[REDACTED]"}',
+        ),
+        (
+            "R8: key=quoted password with space",
+            'password="hello world"',
+            'password="[REDACTED]"',
+        ),
+        (
+            "R8: JSON-escaped secret with space",
+            r'{\"secret\": \"part1 part2\"}',
+            r'{\"secret\": \"[REDACTED]\"}',
+        ),
+        (
+            "R8: JSON-escaped password with semicolon",
+            r'{\"password\": \"abc;def\"}',
+            r'{\"password\": \"[REDACTED]\"}',
+        ),
+        (
+            "R8: JSON-escaped single-quoted token with & and space",
+            r"{\'token\': \'x&y z\'}",
+            r"{\'token\': \'[REDACTED]\'}",
+        ),
+    ]
+    for label, inp, expected in r8_quoted_cases:
+        vm.reset()
+        out_r8 = vm.call_func("RedactSecrets", inp)
+        suite.eq("R8-QuotedRedaction", label, out_r8, expected)
+        out_r8_2 = vm.call_func("RedactSecrets", out_r8)
+        suite.eq(
+            "R8-QuotedRedaction-Idempotency",
+            f"Idempotent: {label}",
+            out_r8_2,
+            out_r8,
+        )
+
+    # 2. R8-UrlEncoded: Turkish prefix-percent false positives & true positives
+    r8_percent_fp_cases: List[Tuple[str, str, str]] = [
+        ("R8: Turkish %20 indirim", "One fifth off", "%20 indirim"),
+        ("R8: Turkish %200.", "Two hundred percent.", "%200."),
+        ("R8: Turkish %20.", "Twenty percent.", "%20."),
+    ]
+    for label, orig, translated in r8_percent_fp_cases:
+        vm.reset()
+        suite.eq(
+            "R8-UrlEncoded",
+            f"IsLikelyUrlEncodedOutput False: {label}",
+            vm.call_func("IsLikelyUrlEncodedOutput", translated, orig),
+            False,
+        )
+        out_r8, s_r8, d_r8 = run_translate(
+            vm,
+            orig,
+            "English",
+            "Turkish",
+            [(200, make_chat_json(translated))],
+            enable_retry=True,
+            max_retries=1,
+        )
+        suite.eq("R8-UrlEncoded", f"Translate preserves: {label}", out_r8, translated)
+        suite.eq("R8-UrlEncoded", f"Translate no retry: {label}", len(vm.http_calls), 1)
+        suite.eq("R8-UrlEncoded", f"Translate UTF8 langs: {label}", (s_r8, d_r8), ("UTF8", "UTF8"))
+
+    r8_percent_tp_cases: List[Tuple[str, str, str, str]] = [
+        ("R8: Hello%20world", "Hello world", "Hello%20world", "Hello world"),
+        ("R8: Wait.%20Stop.", "Wait. Stop.", "Wait.%20Stop.", "Wait. Stop."),
+        ("R8: Hello%2C%20world%21", "Hello, world!", "Hello%2C%20world%21", "Hello, world!"),
+        ("R8: <br%20/>", "a\nb", "<br%20/>", ""),
+    ]
+    for label, orig, encoded, decoded in r8_percent_tp_cases:
+        vm.reset()
+        suite.eq(
+            "R8-UrlEncoded",
+            f"IsLikelyUrlEncodedOutput True: {label}",
+            vm.call_func("IsLikelyUrlEncodedOutput", encoded, orig),
+            True,
+        )
+        cleaned = vm.call_func("CleanTranslatedText", encoded, "English", orig)
+        suite.eq("R8-UrlEncoded", f"CleanTranslatedText decodes: {label}", cleaned, decoded)
+
+    # 3. R8-MarkupVisibleOrig: Translate passes requestText for visible-text checks
+    out_r8_span, s_span, d_span = run_translate(
+        vm,
+        '<span style="color:red">안녕하세요</span>',
+        "Korean",
+        "English",
+        [(200, make_chat_json("Translation: __POT_TAG_A__Hello__POT_TAG_B__"))],
+        enable_retry=True,
+        max_retries=1,
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Span style colon does not suppress wrapper stripping",
+        out_r8_span,
+        '<span style="color:red">Hello</span>',
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Span style colon needs no retry",
+        len(vm.http_calls),
+        1,
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Span style colon UTF8 langs",
+        (s_span, d_span),
+        ("UTF8", "UTF8"),
+    )
+
+    out_r8_href_dec, s_href_dec, d_href_dec = run_translate(
+        vm,
+        '<a href="/a%20b%20c">Hello world</a>',
+        "English",
+        "Spanish",
+        [(200, make_chat_json("__POT_TAG_A__Hello%20world__POT_TAG_B__"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Href %20 does not hide URL-encoded output during clean",
+        out_r8_href_dec,
+        '<a href="/a%20b%20c">Hello world</a>',
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Href %20 clean UTF8 langs",
+        (s_href_dec, d_href_dec),
+        ("UTF8", "UTF8"),
+    )
+
+    out_r8_href_retry, s_href_retry, d_href_retry = run_translate(
+        vm,
+        '<a href="/a%20b%20c">Hello world</a>',
+        "English",
+        "Spanish",
+        [
+            (200, make_chat_json("__POT_TAG_A__Hello%20world__POT_TAG_B__")),
+            (200, make_chat_json("__POT_TAG_A__Hola mundo__POT_TAG_B__")),
+        ],
+        enable_retry=True,
+        max_retries=1,
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Href %20 triggers quality retry and returns clean retry",
+        out_r8_href_retry,
+        '<a href="/a%20b%20c">Hola mundo</a>',
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Href %20 performed 2 HTTP calls (initial + retry)",
+        len(vm.http_calls),
+        2,
+    )
+    suite.eq(
+        "R8-MarkupVisibleOrig",
+        "Href %20 retry UTF8 langs",
+        (s_href_retry, d_href_retry),
+        ("UTF8", "UTF8"),
+    )
+
+    # 4. SSE non-JSON event: error followed immediately by another event: without blank line
+    vm.reset()
+    sse_err_no_blank = (
+        "event: error\n"
+        "data: bad gateway\n"
+        "event: message\n"
+        'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+    )
+    out_sse_err, _, _ = run_translate(
+        vm,
+        "Hello",
+        "English",
+        "Korean",
+        [(200, sse_err_no_blank)],
+        enable_retry=False,
+        debug_mode=True,
+    )
+    suite.check(
+        "R8-SseErrorFlush",
+        "Non-JSON event: error followed by event: message without blank line surfaces error",
+        "bad gateway" in out_sse_err.lower() and "hi" not in out_sse_err.lower(),
+        f"actual={out_sse_err!r}",
+    )
+
+    # Multi-line data: within a single event: error still accumulates
+    vm.reset()
+    sse_err_multiline = (
+        "event: error\n"
+        "data: upstream failure\n"
+        "data: retry later\n\n"
+    )
+    out_sse_ml, _, _ = run_translate(
+        vm,
+        "Hello",
+        "English",
+        "Korean",
+        [(200, sse_err_multiline)],
+        enable_retry=False,
+        debug_mode=True,
+    )
+    suite.check(
+        "R8-SseErrorFlush",
+        "Multi-line data: within a single event: error preserves both lines",
+        "upstream failure" in out_sse_ml.lower() and "retry later" in out_sse_ml.lower(),
+        f"actual={out_sse_ml!r}",
+    )
+
+    # ------------------------------------------------------------------
+    # Round 8.2 (R8.2) regression tests
+    # ------------------------------------------------------------------
+
+    # 1. R8.2-UrlPreserve: preserve %20/%26 inside http(s):// URLs while decoding outside URLs
+    r82_url_orig = "Visit https://example.com/my%20file.pdf?a=1%26b=2 and tomorrow"
+    r82_url_raw = "Visitez https://example.com/my%20file.pdf?a=1%26b=2 et%20demain"
+    r82_url_expected = "Visitez https://example.com/my%20file.pdf?a=1%26b=2 et demain"
+    vm.reset()
+    r82_url_cleaned = vm.call_func("CleanTranslatedText", r82_url_raw, "French", r82_url_orig)
+    suite.eq(
+        "R8.2-UrlPreserve",
+        "CleanTranslatedText preserves %20/%26 in URL and decodes outside URL",
+        r82_url_cleaned,
+        r82_url_expected,
+    )
+    out_r82_url, s_r82_url, d_r82_url = run_translate(
+        vm,
+        r82_url_orig,
+        "English",
+        "French",
+        [(200, make_chat_json(r82_url_raw))],
+        enable_retry=True,
+        max_retries=1,
+    )
+    suite.eq(
+        "R8.2-UrlPreserve",
+        "Translate preserves %20/%26 in URL and decodes outside URL",
+        out_r82_url,
+        r82_url_expected,
+    )
+    suite.eq("R8.2-UrlPreserve", "Translate UTF8 langs", (s_r82_url, d_r82_url), ("UTF8", "UTF8"))
+
+    # 2. R8.2-WinPath: delimiter and preceding \N handling for Windows drive and UNC paths
+    r82_winpath_cases = [
+        r"path=C:\NewFolder",
+        r'path="C:\NewFolder"',
+        r"file:C:\NewFolder",
+        r"file://C:\New",
+        r"Hello,C:\NewFolder",
+        r"dir=\\srv\New",
+        r"a;\\srv\New",
+    ]
+    for wp in r82_winpath_cases:
+        wp_req, wp_parts, wp_toks, wp_ov = call_protect(wp)
+        suite.check(
+            "R8.2-WinPath",
+            f"ProtectMarkup leaves path intact: {wp}",
+            wp_ov is False and wp_parts == [] and wp_toks == [] and wp_req == wp,
+            f"req={wp_req!r}, parts={wp_parts!r}, toks={wp_toks!r}",
+        )
+
+    for wp_nl, wp_nl_expected in [
+        (r"a\NC:\NewFolder", r"a__POT_TAG_A__C:\NewFolder"),
+        (r"a\N\\srv\New", r"a__POT_TAG_A__\\srv\New"),
+    ]:
+        wp_req, wp_parts, wp_toks, wp_ov = call_protect(wp_nl)
+        suite.check(
+            "R8.2-WinPath",
+            f"ProtectMarkup protects only preceding \\N: {wp_nl}",
+            wp_ov is False
+            and wp_parts == [r"\N"]
+            and wp_toks == ["__POT_TAG_A__"]
+            and wp_req == wp_nl_expected,
+            f"req={wp_req!r}, parts={wp_parts!r}, toks={wp_toks!r}",
+        )
+
+    # 3. R8.2-TokenCaseCollision: case-insensitive __POT_TAG_*__ collision avoidance
+    r82_coll_in = "Say __pot_tag_a__ <i>hi</i>"
+    vm.reset()
+    coll_parts_box = VarBox(ASArray())
+    coll_toks_box = VarBox(ASArray())
+    coll_ov_box = VarBox(False)
+    coll_req = vm.call_func("ProtectMarkup", r82_coll_in, coll_parts_box, coll_toks_box, coll_ov_box)
+    coll_parts = [x.to_str() for x in coll_parts_box.val.items]
+    coll_toks = [x.to_str() for x in coll_toks_box.val.items]
+    suite.check(
+        "R8.2-TokenCaseCollision",
+        "ProtectMarkup skips __POT_TAG_A__ on lowercase __pot_tag_a__ collision",
+        coll_ov_box.val is False
+        and coll_parts == ["<i>", "</i>"]
+        and coll_toks == ["__POT_TAG_B__", "__POT_TAG_C__"]
+        and coll_req == "Say __pot_tag_a__ __POT_TAG_B__hi__POT_TAG_C__",
+        f"req={coll_req!r}, parts={coll_parts!r}, toks={coll_toks!r}",
+    )
+    coll_restored = vm.call_func("RestoreMarkup", coll_req, coll_parts_box, coll_toks_box)
+    suite.eq(
+        "R8.2-TokenCaseCollision",
+        "RestoreMarkup roundtrips cleanly with lowercase __pot_tag_a__",
+        coll_restored,
+        r82_coll_in,
+    )
+
+    # 4. R8.2-FenceLangs: unwrap newly added LangTable ISO codes, reject code languages
+    for lang_tag, dst_lang, sample in [
+        ("sv", "Swedish", "Hej världen"),
+        ("pt-br", "Brazilian Portuguese", "Olá mundo"),
+    ]:
+        fenced = f"```{lang_tag}\n{sample}\n```"
+        suite.eq(
+            "R8.2-FenceLangs",
+            f"StripMarkdownCodeFence unwraps {lang_tag} ({dst_lang})",
+            vm.call_func("StripMarkdownCodeFence", fenced, ""),
+            sample,
+        )
+    for code_tag, sample in [
+        ("python", "print('hi')"),
+        ("json", '{"a": 1}'),
+        ("cs", 'Console.WriteLine("hi");'),
+        ("CS", "var x = 1;"),
+    ]:
+        fenced = f"```{code_tag}\n{sample}\n```"
+        suite.eq(
+            "R8.2-FenceLangs",
+            f"StripMarkdownCodeFence keeps {code_tag} fence intact",
+            vm.call_func("StripMarkdownCodeFence", fenced, ""),
+            fenced,
+        )
+    cs_fence = '```cs\nConsole.WriteLine("hi");\n```'
+    suite.eq(
+        "R8.2-FenceLangs",
+        "StripMarkdownCodeFence keeps cs fence intact when dstLang is Czech",
+        vm.call_func("StripMarkdownCodeFence", cs_fence, "Czech"),
+        cs_fence,
+    )
+    suite.eq(
+        "R8.2-FenceLangs",
+        "HasInstructionalWrapper rejects unwrapped cs code fence",
+        vm.call_func("HasInstructionalWrapper", cs_fence, "Czech", "Hello"),
+        True,
+    )
+    suite.eq(
+        "R8.2-FenceLangs",
+        "StripMarkdownCodeFence still unwraps cs when dstLang is explicit 'cs'",
+        vm.call_func("StripMarkdownCodeFence", "```cs\nAhoj světe\n```", "cs"),
+        "Ahoj světe",
+    )
+
+    # ------------------------------------------------------------------
+    # Round 8.3 (R8.3) regression tests
+    # ------------------------------------------------------------------
+
+    # 1. R8.3-EncodedThink: URL-encoded <think>/<thought> blocks decoded and stripped/rejected
+    out_r83_enc1, s_r83_enc1, d_r83_enc1 = run_translate(
+        vm,
+        "Hello world",
+        "Japanese",
+        "English",
+        [(200, make_chat_json("%3Cthink%3Ereason%3C%2Fthink%3EHello%20world"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-EncodedThink",
+        "Translate strips URL-encoded think block with %20",
+        out_r83_enc1,
+        "Hello world",
+    )
+    suite.eq("R8.3-EncodedThink", "Encoded think with %20 UTF8 langs", (s_r83_enc1, d_r83_enc1), ("UTF8", "UTF8"))
+
+    out_r83_enc2, s_r83_enc2, d_r83_enc2 = run_translate(
+        vm,
+        "こんにちは世界",
+        "Japanese",
+        "English",
+        [(200, make_chat_json("%3Cthink%3Ereason%3C%2Fthink%3EHello world"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-EncodedThink",
+        "Translate strips URL-encoded think block with normal spaces",
+        out_r83_enc2,
+        "Hello world",
+    )
+    suite.eq("R8.3-EncodedThink", "Encoded think with normal spaces UTF8 langs", (s_r83_enc2, d_r83_enc2), ("UTF8", "UTF8"))
+
+    out_r83_unclosed, _, _ = run_translate(
+        vm,
+        "こんにちは世界",
+        "Japanese",
+        "English",
+        [(200, make_chat_json("%3Cthink%3Eunclosed%20Hello%20world"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-EncodedThink",
+        "Translate rejects unclosed URL-encoded think block",
+        out_r83_unclosed,
+        "",
+    )
+    suite.eq(
+        "R8.3-EncodedThink",
+        "Rejected unclosed URL-encoded think block sets format error",
+        vm.get_global("last_error"),
+        "Model output failed subtitle format validation.",
+    )
+
+    r83_url_orig = "See https://example.com/?q=%3Ca%3E and go"
+    r83_url_raw = "See https://example.com/?q=%3Ca%3E and%20go"
+    out_r83_url, s_r83_url, d_r83_url = run_translate(
+        vm,
+        r83_url_orig,
+        "French",
+        "English",
+        [(200, make_chat_json(r83_url_raw))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-EncodedThink",
+        "Translate preserves %3C/%3E inside literal URL while decoding outside",
+        out_r83_url,
+        r83_url_orig,
+    )
+    suite.eq("R8.3-EncodedThink", "URL %3C/%3E preserve UTF8 langs", (s_r83_url, d_r83_url), ("UTF8", "UTF8"))
+
+    # 2. R8.3-ColonSafeguard: consistent IsEnglishColonSafeguard for English colons
+    out_r83_col1, s_r83_col1, d_r83_col1 = run_translate(
+        vm,
+        "翻译文本：你好",
+        "Chinese",
+        "English",
+        [(200, make_chat_json("Translated text: Hello"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-ColonSafeguard",
+        "Preserves 'Translated text: Hello' when source has fullwidth colon",
+        out_r83_col1,
+        "Translated text: Hello",
+    )
+    suite.eq("R8.3-ColonSafeguard", "Translated text safeguard UTF8 langs", (s_r83_col1, d_r83_col1), ("UTF8", "UTF8"))
+
+    out_r83_col2, s_r83_col2, d_r83_col2 = run_translate(
+        vm,
+        "这里是英文：你好",
+        "Chinese",
+        "English",
+        [(200, make_chat_json("Here is the English: Hello"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-ColonSafeguard",
+        "Preserves 'Here is the English: Hello' when source has fullwidth colon",
+        out_r83_col2,
+        "Here is the English: Hello",
+    )
+    suite.eq("R8.3-ColonSafeguard", "Here is the English safeguard UTF8 langs", (s_r83_col2, d_r83_col2), ("UTF8", "UTF8"))
+
+    out_r83_ctrl1, _, _ = run_translate(
+        vm,
+        "你好",
+        "Chinese",
+        "English",
+        [(200, make_chat_json("Translated text: Hello"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-ColonSafeguard",
+        "Still strips 'Translated text: Hello' when source has no colon",
+        out_r83_ctrl1,
+        "Hello",
+    )
+
+    out_r83_ctrl2, _, _ = run_translate(
+        vm,
+        "你好",
+        "Chinese",
+        "English",
+        [(200, make_chat_json("Here is the English: Hello"))],
+        enable_retry=False,
+    )
+    suite.eq(
+        "R8.3-ColonSafeguard",
+        "Still strips 'Here is the English: Hello' when source has no colon",
+        out_r83_ctrl2,
+        "Hello",
+    )
+
+    # ------------------------------------------------------------------
+    # Round 8.4 (R8.4) regression tests
+    # ------------------------------------------------------------------
+
+    # 1. R8.4-WinPath: multi-segment Windows paths and '>' left delimiter
+    r84_winpath_cases = [
+        r"C:\Users\Nina",
+        r"D:\Movies\New\clip.mkv",
+        r"C:\a\b\New",
+        r"C:\a\Nb\Nc",
+        r'Say: "C:\Users\Nina"',
+        r"Path: C:\Users\Nina",
+        r"file:C:\NewFolder",
+        r"path=C:\NewFolder",
+    ]
+    for wp in r84_winpath_cases:
+        wp_req, wp_parts, wp_toks, wp_ov = call_protect(wp)
+        suite.check(
+            "R8.4-WinPath",
+            f"ProtectMarkup leaves multi-segment path intact: {wp}",
+            wp_ov is False and wp_parts == [] and wp_toks == [] and wp_req == wp,
+            f"req={wp_req!r}, parts={wp_parts!r}, toks={wp_toks!r}",
+        )
+
+    for wp_html, wp_parts_exp, wp_req_exp in [
+        (r"<b>C:\New</b>", ["<b>", "</b>"], r"__POT_TAG_A__C:\New__POT_TAG_B__"),
+        (r"<i>C:\Users\Nina</i>", ["<i>", "</i>"], r"__POT_TAG_A__C:\Users\Nina__POT_TAG_B__"),
+        (r"a\NC:\NewFolder", [r"\N"], r"a__POT_TAG_A__C:\NewFolder"),
+    ]:
+        wp_req, wp_parts, wp_toks, wp_ov = call_protect(wp_html)
+        suite.check(
+            "R8.4-WinPath",
+            f"ProtectMarkup preserves path alongside markup/\\N: {wp_html}",
+            wp_ov is False and wp_parts == wp_parts_exp and wp_req == wp_req_exp,
+            f"req={wp_req!r}, parts={wp_parts!r}, toks={wp_toks!r}",
+        )
+        tok_end_box = VarBox(-1)
+        slash_pos = wp_html.rfind(r"\N")
+        suite.eq(
+            "R8.4-WinPath",
+            f"IsWindowsPathTokenSpan recognizes path directly: {wp_html}",
+            vm.call_func("IsWindowsPathTokenSpan", wp_html, slash_pos, tok_end_box),
+            True,
+        )
+
+    # Standalone ASS \N must still be protected
+    wp_sa_req, wp_sa_parts, wp_sa_toks, wp_sa_ov = call_protect(r"Line 1\NLine 2")
+    suite.check(
+        "R8.4-WinPath",
+        "Standalone ASS \\N is still protected",
+        wp_sa_ov is False
+        and wp_sa_parts == [r"\N"]
+        and wp_sa_toks == ["__POT_TAG_A__"]
+        and wp_sa_req == "Line 1__POT_TAG_A__Line 2",
+        f"req={wp_sa_req!r}, parts={wp_sa_parts!r}, toks={wp_sa_toks!r}",
+    )
+
+    # 2. R8.4-UrlBoundary: URL start boundary and percent-encoded delimiter endings
+    r84_url_cases = [
+        ("Visit%20https://example.com%20now", "English", "Visit https://example.com now", "Visit https://example.com now"),
+        ("See%20https://a.com%20Hello%2C%20world%21", "English", "See https://a.com Hello, world!", "See https://a.com Hello, world!"),
+        ("(see%20https://a.com/foo%29%20bar", "English", "(see https://a.com/foo) bar", "(see https://a.com/foo) bar"),
+        ("%3Cthink%3Esee%20https://example.com%3C/think%3E%20Hello", "English", "Hello", "Hello"),
+        (
+            "Visitez https://example.com/my%20file.pdf?a=1%26b=2 et%20demain",
+            "French",
+            "Visit https://example.com/my%20file.pdf?a=1%26b=2 and tomorrow",
+            "Visitez https://example.com/my%20file.pdf?a=1%26b=2 et demain",
+        ),
+        (
+            "See https://example.com/?q=%3Ca%3E and%20go",
+            "English",
+            "See https://example.com/?q=%3Ca%3E and go",
+            "See https://example.com/?q=%3Ca%3E and go",
+        ),
+        (
+            "<i>https://example.com/a%20b</i> Hello",
+            "English",
+            "<i>https://example.com/a%20b</i> Hello",
+            "<i>https://example.com/a%20b</i> Hello",
+        ),
+    ]
+    for raw_in, dst_lang, orig_in, expected_out in r84_url_cases:
+        vm.reset()
+        actual = vm.call_func("CleanTranslatedText", raw_in, dst_lang, orig_in)
+        suite.eq(
+            "R8.4-UrlBoundary",
+            f"CleanTranslatedText handles URL boundary: {raw_in}",
+            actual,
+            expected_out,
+        )
+    suite.eq(
+        "R8.4-UrlBoundary",
+        "Non-boundary myhttp:// is not treated as HTTP URL in StripHttpUrls",
+        vm.call_func("StripHttpUrls", "myhttp://example.com%20now"),
+        "myhttp://example.com%20now",
+    )
+    suite.eq(
+        "R8.4-UrlBoundary",
+        "Non-boundary myhttp:// decodes escapes normally",
+        vm.call_func("DecodeCommonUrlEscapesOutsideUrls", "myhttp://example.com%20now"),
+        "myhttp://example.com now",
+    )
+
+    # 3. R8.4-SinglePercent20: detect right-letter-adjacent & bridged-digit %20 without Turkish FPs
+    r84_p20_tp_cases = [
+        ("%20Hello", "Hello", "Hello"),
+        ('"%20Hello"', '"Hello"', '" Hello"'),
+        ("—%20Wait", "—Wait", "— Wait"),
+        ("[%20Hello]", "[Hello]", "[ Hello]"),
+        (" %20World", " World", "World"),
+        ("Hello!%20123", "Hello! 123", "Hello! 123"),
+    ]
+    for raw_in, orig_in, expected_clean in r84_p20_tp_cases:
+        vm.reset()
+        suite.eq(
+            "R8.4-SinglePercent20",
+            f"IsLikelyUrlEncodedOutput True: {raw_in!r}",
+            vm.call_func("IsLikelyUrlEncodedOutput", raw_in, orig_in),
+            True,
+        )
+        suite.eq(
+            "R8.4-SinglePercent20",
+            f"CleanTranslatedText decodes: {raw_in!r}",
+            vm.call_func("CleanTranslatedText", raw_in, "English", orig_in),
+            expected_clean,
+        )
+
+    r84_p20_fp_cases = [
+        ("%20 indirim", "20% discount"),
+        ("%200.", "200%."),
+        ("%20.", "20%."),
+        ("%20'si", "20% of it"),
+        ("%20-%20", "20%-20%"),
+        ("%20 ila %27", "20% to 27%"),
+    ]
+    for tr_out, tr_orig in r84_p20_fp_cases:
+        vm.reset()
+        suite.eq(
+            "R8.4-SinglePercent20",
+            f"Turkish FP IsLikelyUrlEncodedOutput False: {tr_out!r}",
+            vm.call_func("IsLikelyUrlEncodedOutput", tr_out, tr_orig),
+            False,
+        )
+        suite.eq(
+            "R8.4-SinglePercent20",
+            f"Turkish FP CleanTranslatedText preserves verbatim: {tr_out!r}",
+            vm.call_func("CleanTranslatedText", tr_out, "Turkish", tr_orig),
+            tr_out,
+        )
+
+    # 4. R8.4-RedactEscapedQuote: single-backslash escapes inside escaped-quote values
+    r84_redact_cases = [
+        (r'{\"token\": \"abc\nsecret123\", \"ok\": 1}', r'{\"token\": \"[REDACTED]\", \"ok\": 1}'),
+        (r'{\"token\": \"abc\'secret123\", \"ok\": 1}', r'{\"token\": \"[REDACTED]\", \"ok\": 1}'),
+        (r'{\"token\": \"abc\u0041secret\", \"ok\": 1}', r'{\"token\": \"[REDACTED]\", \"ok\": 1}'),
+        (r'{\"token\": \"abc\tsecret\", \"ok\": 1}', r'{\"token\": \"[REDACTED]\", \"ok\": 1}'),
+    ]
+    for inp, expected_red in r84_redact_cases:
+        vm.reset()
+        red1 = vm.call_func("RedactSecrets", inp)
+        red2 = vm.call_func("RedactSecrets", red1)
+        suite.eq(
+            "R8.4-RedactEscapedQuote",
+            f"Redacts escaped-quote value cleanly: {inp}",
+            red1,
+            expected_red,
+        )
+        suite.eq(
+            "R8.4-RedactEscapedQuote",
+            f"Idempotent redaction: {inp}",
+            red2,
+            red1,
+        )
+
+    # ------------------------------------------------------------------
+    # Round 8.5 (R8.5) regression tests
+    # ------------------------------------------------------------------
+
+    # 1. R8.5-WinPathTokEnd: stop tokEnd at markup/field delimiters so trailing \N is protected
+    for wp_html, wp_parts_exp, wp_req_exp in [
+        (
+            r"<b>C:\New</b>Hello\NWorld",
+            ["<b>", "</b>", r"\N"],
+            r"__POT_TAG_A__C:\New__POT_TAG_B__Hello__POT_TAG_C__World",
+        ),
+        (
+            r"<b>C:\New</b>\Next",
+            ["<b>", "</b>", r"\N"],
+            r"__POT_TAG_A__C:\New__POT_TAG_B____POT_TAG_C__ext",
+        ),
+        (
+            r"<i>C:\New</i>\Next",
+            ["<i>", "</i>", r"\N"],
+            r"__POT_TAG_A__C:\New__POT_TAG_B____POT_TAG_C__ext",
+        ),
+    ]:
+        wp_req, wp_parts, wp_toks, wp_ov = call_protect(wp_html)
+        suite.check(
+            "R8.5-WinPathTokEnd",
+            f"ProtectMarkup protects trailing \\N without splitting C:\\New: {wp_html}",
+            wp_ov is False and wp_parts == wp_parts_exp and wp_req == wp_req_exp,
+            f"req={wp_req!r}, parts={wp_parts!r}, toks={wp_toks!r}",
+        )
+
+    # 2. R8.5-RedactOddBackslash: odd bsCount >= 3 non-quote escapes in escaped-quote values
+    r85_redact_cases = [
+        (r'{"error":"api_key=\"sk-123\\\tdef\""}', r'{"error":"api_key=\"[REDACTED]\""}'),
+        (r'{"error":"api_key=\"sk-123\\\u0020def\""}', r'{"error":"api_key=\"[REDACTED]\""}'),
+        (r'{"error":"Bearer \"sk-123\\\u0020def\""}', r'{"error":"Bearer \"[REDACTED]\""}'),
+    ]
+    for inp, expected_red in r85_redact_cases:
+        vm.reset()
+        red1 = vm.call_func("RedactSecrets", inp)
+        red2 = vm.call_func("RedactSecrets", red1)
+        suite.eq(
+            "R8.5-RedactOddBackslash",
+            f"Redacts odd-backslash escaped value cleanly: {inp}",
+            red1,
+            expected_red,
+        )
+        suite.eq(
+            "R8.5-RedactOddBackslash",
+            f"Idempotent redaction: {inp}",
+            red2,
+            red1,
+        )
+
+    # 3. R8.5-UrlPathEscapes: preserve path/query escapes & recognize %3a/%3d URL starts
+    vm.reset()
+    suite.eq(
+        "R8.5-UrlPathEscapes",
+        "Preserves %27 and %20 inside URL path",
+        vm.call_func("DecodeCommonUrlEscapesOutsideUrls", "https://example.com/it%27s%20ok"),
+        "https://example.com/it%27s%20ok",
+    )
+    vm.reset()
+    suite.eq(
+        "R8.5-UrlPathEscapes",
+        "Preserves %29%20b inside URL path when no unclosed '(' precedes URL",
+        vm.call_func("IsLikelyUrlEncodedOutput", "Link: https://example.com/a%29%20b", "Link"),
+        False,
+    )
+    vm.reset()
+    suite.eq(
+        "R8.5-UrlPathEscapes",
+        "Preserves %5d%20b inside URL path when no unclosed '[' precedes URL",
+        vm.call_func("IsLikelyUrlEncodedOutput", "Link: https://example.com/a%5d%20b", "Link"),
+        False,
+    )
+    vm.reset()
+    suite.eq(
+        "R8.5-UrlPathEscapes",
+        "Recognizes URL start after %3D",
+        vm.call_func("IsLikelyUrlEncodedOutput", "url%3Dhttp://example.com/a%20b", "check"),
+        False,
+    )
+    vm.reset()
+    suite.eq(
+        "R8.5-UrlPathEscapes",
+        "Recognizes URL start after %3A",
+        vm.call_func("IsLikelyUrlEncodedOutput", "see%3Ahttps://example.com/a%20b", "check"),
+        False,
+    )
+    vm.reset()
+    suite.eq(
+        "R8.5-UrlPathEscapes",
+        "Still stops at %29 when unclosed '(' precedes URL",
+        vm.call_func("DecodeCommonUrlEscapesOutsideUrls", "(see%20https://a.com/foo%29%20bar"),
+        "(see https://a.com/foo) bar",
+    )
+
+    # Round 8.6: closing delimiters on Windows path tokEnd + percent-encoded quote/bracket URL openers
+    for r86_label, r86_in, r86_expected_pos in [
+        ("(C:\\New)Hello\\NWorld", "(C:\\New)Hello\\NWorld", 13),
+        ("[C:\\New]Hello\\NWorld", "[C:\\New]Hello\\NWorld", 13),
+        ("{C:\\New}Hello\\NWorld", "{C:\\New}Hello\\NWorld", 13),
+        ("C:\\New/Hello\\NWorld", "C:\\New/Hello\\NWorld", 12),
+    ]:
+        vm.reset()
+        suite.eq(
+            "R8.6-WinPathTokEnd",
+            f"FindAssEscapeStart protects trailing \\N after closing delimiter: {r86_label}",
+            vm.call_func("FindAssEscapeStart", r86_in, 0, False),
+            r86_expected_pos,
+        )
+
+    for r86_u_label, r86_u_in in [
+        ("%22https://a.com/foo%22%20%E2%80%AEsecret", "%22https://a.com/foo%22%20%E2%80%AEsecret"),
+        ("%27https://a.com/foo%27%20%E2%80%AEsecret", "%27https://a.com/foo%27%20%E2%80%AEsecret"),
+        ("href=%22https://a.com/path%22%20%20world", "href=%22https://a.com/path%22%20%20world"),
+        ("%28https://a.com/foo%29%20%E2%80%AEsecret", "%28https://a.com/foo%29%20%E2%80%AEsecret"),
+        ("%5bhttps://a.com/foo%5d%20%E2%80%AEsecret", "%5bhttps://a.com/foo%5d%20%E2%80%AEsecret"),
+        ("%28https://a.com/foo%29%20bar", "%28https://a.com/foo%29%20bar"),
+        ("%28see%20https://a.com/foo%29%20%E2%80%AEsecret", "%28see%20https://a.com/foo%29%20%E2%80%AEsecret"),
+    ]:
+        vm.reset()
+        suite.eq(
+            "R8.6-UrlEncodedOpeners",
+            f"ContainsUrlEncodedToken detects trailing escapes after percent-quoted/bracketed URL: {r86_u_label}",
+            vm.call_func("ContainsUrlEncodedToken", r86_u_in, ""),
+            True,
+        )
+
+    vm.reset()
+    suite.eq(
+        "R8.6-UrlEncodedOpeners",
+        "DecodeCommonUrlEscapesOutsideUrls decodes outside %22-quoted URL while keeping URL intact",
+        vm.call_func("DecodeCommonUrlEscapesOutsideUrls", "%22https://a.com/my%20file%22%20bar"),
+        '"https://a.com/my%20file" bar',
+    )
+    vm.reset()
+    suite.eq(
+        "R8.6-UrlEncodedOpeners",
+        "DecodeCommonUrlEscapesOutsideUrls decodes outside %28-bracketed URL while keeping URL intact",
+        vm.call_func("DecodeCommonUrlEscapesOutsideUrls", "%28https://a.com/my%20file%29%20bar"),
+        "(https://a.com/my%20file) bar",
+    )
+    vm.reset()
+    suite.eq(
+        "R8.6-UrlEncodedOpeners",
+        "DecodeCommonUrlEscapesOutsideUrls decodes outside %5b-bracketed URL while keeping URL intact",
+        vm.call_func("DecodeCommonUrlEscapesOutsideUrls", "%5bhttps://a.com/my%20file%5d%20bar"),
+        "[https://a.com/my%20file] bar",
+    )
+
     # Ensure every opened HTTP handle was closed
     unclosed = [r.url for r in vm.http_calls if not r.closed]
     suite.check("PartB-HTTP", "All opened HTTP handles closed", len(unclosed) == 0, f"unclosed={unclosed}")
