@@ -4277,6 +4277,195 @@ def run_part_b(suite: Suite, program: Program) -> None:
         "ok",
     )
 
+    # ------------------------------------------------------------------
+    # Round 7 (R7-BearerRedaction) regression tests
+    # ------------------------------------------------------------------
+    r7_bearer_cases: List[Tuple[str, str, str]] = [
+        (
+            "R7: Bearer base64 rejected",
+            'Bearer dXNlcjpwYXNz= rejected',
+            'Bearer [REDACTED] rejected',
+        ),
+        (
+            "R7: Bearer base64 comma retry",
+            'Bearer dXNlcjpwYXNz=, retry',
+            'Bearer [REDACTED], retry',
+        ),
+        (
+            "R7: Bearer base64 world rejected",
+            'Bearer d29ybGQ= rejected',
+            'Bearer [REDACTED] rejected',
+        ),
+        (
+            "R7: Bearer base64 world comma retry",
+            'Bearer d29ybGQ=, retry',
+            'Bearer [REDACTED], retry',
+        ),
+        (
+            "R7: JSON error Invalid Bearer base64",
+            r'{"error": "Invalid Bearer dXNlcjpwYXNz="}',
+            r'{"error": "Invalid Bearer [REDACTED]"}',
+        ),
+        (
+            "R7: JSON error Invalid Bearer base64 with next",
+            r'{"error": "Invalid Bearer dXNlcjpwYXNz=", "next": "ok"}',
+            r'{"error": "Invalid Bearer [REDACTED]", "next": "ok"}',
+        ),
+        (
+            "R7: single-quoted dict Invalid Bearer base64",
+            "{'error': 'Invalid Bearer dXNlcjpwYXNz='}",
+            "{'error': 'Invalid Bearer [REDACTED]'}",
+        ),
+        (
+            "R7: JSON msg Bearer jwt quoted composite",
+            r'{"msg": "Bearer jwt=\"part1 part2\""}',
+            r'{"msg": "Bearer jwt=\"[REDACTED]\""}',
+        ),
+        (
+            "R7: JSON msg Bearer token quoted composite",
+            r'{"msg": "Bearer token=\"part1 part2\""}',
+            r'{"msg": "Bearer token=\"[REDACTED]\""}',
+        ),
+        (
+            "R7: JSON msg Bearer quoted composite",
+            r'{"msg": "Bearer \"part1 part2\""}',
+            r'{"msg": "Bearer \"[REDACTED]\""}',
+        ),
+        (
+            "R7: JSON Authorization Bearer quoted composite",
+            r'{"Authorization": "Bearer \"part1 part2\""}',
+            r'{"Authorization": "Bearer \"[REDACTED]\""}',
+        ),
+        (
+            "R7: Authorization header Bearer quoted composite",
+            'Authorization: Bearer "part1 part2"',
+            'Authorization: Bearer "[REDACTED]"',
+        ),
+        (
+            "R7: apostrophe prefix Bearer token quoted composite",
+            "Don't fail: Bearer token='part1 part2'",
+            "Don't fail: Bearer token='[REDACTED]'",
+        ),
+        (
+            "R7: Bearer token secret rejected",
+            'Bearer token=secret rejected',
+            'Bearer token=[REDACTED] rejected',
+        ),
+    ]
+    for label, inp, expected in r7_bearer_cases:
+        vm.reset()
+        out_r7 = vm.call_func("RedactSecrets", inp)
+        suite.eq("R7-BearerRedaction", label, out_r7, expected)
+        out_r7_2 = vm.call_func("RedactSecrets", out_r7)
+        suite.eq(
+            "R7-BearerRedaction-Idempotency",
+            f"Idempotent: {label}",
+            out_r7_2,
+            out_r7,
+        )
+
+    vm.reset()
+    r7_unclosed_in = 'error: Bearer dXNlcjpwYXNz="'
+    out_r7_unclosed = vm.call_func("RedactSecrets", r7_unclosed_in)
+    suite.check(
+        "R7-BearerRedaction",
+        "R7: Bearer base64 before unclosed double quote is redacted",
+        'dXNlcjpwYXNz' not in out_r7_unclosed,
+        f"out={out_r7_unclosed!r}",
+    )
+    out_r7_unclosed_2 = vm.call_func("RedactSecrets", out_r7_unclosed)
+    suite.eq(
+        "R7-BearerRedaction-Idempotency",
+        "Idempotent: R7 Bearer base64 before unclosed double quote",
+        out_r7_unclosed_2,
+        out_r7_unclosed,
+    )
+
+    vm.reset()
+    r7_tok_bearer_in = r'{"token": "Bearer secret123"}'
+    out_r7_tok_bearer = vm.call_func("RedactSecrets", r7_tok_bearer_in)
+    suite.check(
+        "R7-BearerRedaction",
+        "R7: JSON token field with Bearer secret is redacted",
+        "secret123" not in out_r7_tok_bearer,
+        f"out={out_r7_tok_bearer!r}",
+    )
+    out_r7_tok_bearer_2 = vm.call_func("RedactSecrets", out_r7_tok_bearer)
+    suite.eq(
+        "R7-BearerRedaction-Idempotency",
+        "Idempotent: R7 JSON token field with Bearer secret",
+        out_r7_tok_bearer_2,
+        out_r7_tok_bearer,
+    )
+
+    # Round 7.2 regression cases (Helium final review findings #1-#4 + extra edge cases)
+    r72_exact_cases: List[Tuple[str, str, str]] = [
+        (
+            "R7.2: JSON token field with Basic secret",
+            r'{"token": "Basic dXNlcjpwYXNz"}',
+            r'{"token": "Basic [REDACTED]"}',
+        ),
+        (
+            "R7.2: Authorization unclosed quoted token param",
+            'Authorization: Bearer token="part1 part2',
+            'Authorization: Bearer token="[REDACTED]',
+        ),
+        (
+            "R7.2: JSON Authorization unclosed escaped token param",
+            r'{"Authorization": "Bearer token=\"part1 part2"}',
+            r'{"Authorization": "Bearer token=\"[REDACTED]"}',
+        ),
+        (
+            "R7.2: JSON Authorization unclosed mismatched single quote preserves sibling field",
+            '{"Authorization": "Bearer \'part1", "user": "alice"}',
+            '{"Authorization": "Bearer \'[REDACTED]", "user": "alice"}',
+        ),
+        (
+            "R7.2: JSON msg unclosed mismatched single quote preserves sibling field",
+            '{"msg": "Bearer \'part1", "note": "ok"}',
+            '{"msg": "Bearer \'[REDACTED]", "note": "ok"}',
+        ),
+        (
+            "R7.2: quoteScanPos resets lineQuote across lone LF after trailing backslash",
+            '"foo\\\nBearer token="part1 part2"',
+            '"foo\\\nBearer token="[REDACTED]"',
+        ),
+        (
+            "R7.2: Bearer tab quoted token param",
+            'Bearer\ttoken="part1 part2"',
+            'Bearer\ttoken="[REDACTED]"',
+        ),
+        (
+            "R7.2: Bearer uppercase TOKEN param rejected",
+            'Bearer TOKEN=secret rejected',
+            'Bearer TOKEN=[REDACTED] rejected',
+        ),
+    ]
+    for label, inp, expected in r72_exact_cases:
+        vm.reset()
+        out_r72 = vm.call_func("RedactSecrets", inp)
+        suite.eq("R7.2-BearerRedaction", label, out_r72, expected)
+        out_r72_2 = vm.call_func("RedactSecrets", out_r72)
+        suite.eq("R7.2-BearerRedaction-Idempotency", f"Idempotent: {label}", out_r72_2, out_r72)
+
+    r72_forbidden_cases: List[Tuple[str, str, str]] = [
+        ("R7.2: Bearer x-api-key colon header", "Bearer x-api-key: sk_live_abc123", "sk_live_abc123"),
+        ("R7.2: Error missing Bearer api_key colon", "Error: missing Bearer api_key: secret123", "secret123"),
+        ("R7.2: Bearer x-api-key colon quoted", 'Bearer x-api-key: "secret123"', "secret123"),
+        ("R7.2: Bearer base64 before quote next", 'error: Bearer dXNlcjpwYXNz=" next', "dXNlcjpwYXNz"),
+    ]
+    for label, inp, forbidden in r72_forbidden_cases:
+        vm.reset()
+        out_r72 = vm.call_func("RedactSecrets", inp)
+        suite.check(
+            "R7.2-BearerRedaction",
+            label,
+            forbidden not in out_r72,
+            f"forbidden={forbidden!r}, out={out_r72!r}",
+        )
+        out_r72_2 = vm.call_func("RedactSecrets", out_r72)
+        suite.eq("R7.2-BearerRedaction-Idempotency", f"Idempotent: {label}", out_r72_2, out_r72)
+
     # Ensure every opened HTTP handle was closed
     unclosed = [r.url for r in vm.http_calls if not r.closed]
     suite.check("PartB-HTTP", "All opened HTTP handles closed", len(unclosed) == 0, f"unclosed={unclosed}")
