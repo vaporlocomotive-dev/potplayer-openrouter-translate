@@ -4018,6 +4018,300 @@ def run_part_b(suite: Suite, program: Program) -> None:
         out_d2_bare_jwt,
     )
 
+    # R6.3 audit regression: credentials ending in '=' must not be misparsed as key=value params
+    r63_bearer_equals_cases = [
+        ("lowercase padded token at end of line", "Bearer abcdef= ", "Bearer [REDACTED] ", ["abcdef"]),
+        ("lowercase padded token before comma", "Bearer abcdef=, next", "Bearer [REDACTED], next", ["abcdef"]),
+        ("uppercase padded token before word", "Bearer ABCDEFGH1234= rejected", "Bearer [REDACTED] rejected", ["ABCDEFGH1234"]),
+        ("token with '=' inside", "Bearer ABCDEFGH1234=xxxx", "Bearer [REDACTED]", ["ABCDEFGH1234", "xxxx"]),
+        ("JSON closing quote after '='", '{"note": "Bearer dXNlcjpwYXNz="}', '{"note": "Bearer [REDACTED]"}', ["dXNlcjpwYXNz"]),
+        (
+            "JSON closing quote before next field",
+            '{"note": "Bearer dXNlcjpwYXNz=", "x": 1}',
+            '{"note": "Bearer [REDACTED]", "x": 1}',
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "Authorization Bearer closing quote",
+            'Authorization: Bearer ABCDEFGH1234="}',
+            'Authorization: Bearer [REDACTED]"}',
+            ["ABCDEFGH1234"],
+        ),
+        (
+            "Authorization Token closing quote",
+            'Authorization: Token ABCDEFGH1234="}',
+            'Authorization: Token [REDACTED]"}',
+            ["ABCDEFGH1234"],
+        ),
+        (
+            "custom header Bearer closing quote",
+            'X-Auth: Bearer ABCDEFGH1234="}',
+            'X-Auth: Bearer [REDACTED]"}',
+            ["ABCDEFGH1234"],
+        ),
+        (
+            "quoted Bearer token param with space",
+            'Bearer token="part1 part2"',
+            'Bearer token="[REDACTED]"',
+            ["part1", "part2"],
+        ),
+        (
+            "quoted colon key/value with space",
+            'client_secret: "abc def"',
+            'client_secret: "[REDACTED]"',
+            ["abc", "def"],
+        ),
+    ]
+    for label, inp, expected, forbidden in r63_bearer_equals_cases:
+        vm.reset()
+        out_r63 = vm.call_func("RedactSecrets", inp)
+        leaked_r63 = [s for s in forbidden if s in out_r63]
+        suite.check(
+            "R6.3-Defect2",
+            f"R6.3 Bearer/redaction '=' boundary: {label}",
+            out_r63 == expected and len(leaked_r63) == 0,
+            f"expected={expected!r}, actual={out_r63!r}, leaked={leaked_r63}",
+        )
+        suite.eq(
+            "R6.3-Defect2-Idempotency",
+            f"Idempotent: R6.3 '{label}'",
+            vm.call_func("RedactSecrets", out_r63),
+            out_r63,
+        )
+
+    # R6.4 residual audit: quoted Bearer values with whitespace around '=' and
+    # Cookie/Set-Cookie header values containing '}', ']', or '>'.
+    r64_bearer_cases = [
+        (
+            "bare Bearer token comma value",
+            'Bearer token="my,secret"',
+            'Bearer token="[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer token semicolon value",
+            'Bearer token="my;secret"',
+            'Bearer token="[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer token space value",
+            'Bearer token="part1 part2"',
+            'Bearer token="[REDACTED]"',
+            ["part1", "part2"],
+        ),
+        (
+            "bare Bearer token comma-space value",
+            'Bearer token="part1, part2"',
+            'Bearer token="[REDACTED]"',
+            ["part1", "part2"],
+        ),
+        (
+            "bare Bearer token spaced equals",
+            'Bearer token = "my,secret"',
+            'Bearer token = "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer token space before equals",
+            'Bearer token ="my,secret"',
+            'Bearer token ="[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer token space after equals",
+            'Bearer token= "my,secret"',
+            'Bearer token= "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer token tabs around equals",
+            'Bearer token\t=\t"part1 part2"',
+            'Bearer token\t=\t"[REDACTED]"',
+            ["part1", "part2"],
+        ),
+        (
+            "Authorization Bearer token comma value",
+            'Authorization: Bearer token="my,secret"',
+            'Authorization: Bearer token="[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "Authorization Bearer token spaced equals",
+            'Authorization: Bearer token = "my,secret"',
+            'Authorization: Bearer token = "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "Authorization Bearer token space after equals",
+            'Authorization: Bearer token= "my,secret"',
+            'Authorization: Bearer token= "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "Authorization Bearer unknown param spaced equals",
+            'Authorization: Bearer credential = "my,secret"',
+            'Authorization: Bearer credential = "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer unknown param spaced equals",
+            'Bearer credential = "my,secret"',
+            'Bearer credential = "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "Authorization Token token spaced equals",
+            'Authorization: Token token = "my,secret"',
+            'Authorization: Token token = "[REDACTED]"',
+            ["my", "secret"],
+        ),
+        (
+            "bare Bearer padded token followed by double-quoted text",
+            'Bearer dXNlcjpwYXNz= "next"',
+            'Bearer [REDACTED] "next"',
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "bare Bearer padded token followed by single-quoted text",
+            "Bearer dXNlcjpwYXNz= 'next'",
+            "Bearer [REDACTED] 'next'",
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "bare Bearer padded token followed by tab and quoted text",
+            'Bearer dXNlcjpwYXNz=\t"next"',
+            'Bearer [REDACTED]\t"next"',
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "bare Bearer padded token followed by multi-word quoted text",
+            'Bearer ABCDEFGH1234= "rejected request"',
+            'Bearer [REDACTED] "rejected request"',
+            ["ABCDEFGH1234"],
+        ),
+        (
+            "Authorization Bearer padded token followed by quoted text",
+            'Authorization: Bearer dXNlcjpwYXNz= "next"',
+            'Authorization: Bearer [REDACTED] "next"',
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "Authorization Token padded token followed by quoted text",
+            'Authorization: Token dXNlcjpwYXNz= "next"',
+            'Authorization: Token [REDACTED] "next"',
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "JSON Bearer padded token followed by escaped quoted text",
+            r'{"msg": "Bearer dXNlcjpwYXNz= \"next\""}',
+            r'{"msg": "Bearer [REDACTED] \"next\""}',
+            ["dXNlcjpwYXNz"],
+        ),
+    ]
+    for label, inp, expected, forbidden in r64_bearer_cases:
+        vm.reset()
+        out_r64 = vm.call_func("RedactSecrets", inp)
+        leaked_r64 = [s for s in forbidden if s in out_r64]
+        suite.check(
+            "R6.4-BearerQuoted",
+            f"R6.4 Bearer quoted value: {label}",
+            out_r64 == expected and len(leaked_r64) == 0,
+            f"expected={expected!r}, actual={out_r64!r}, leaked={leaked_r64}",
+        )
+        suite.eq(
+            "R6.4-BearerQuoted-Idempotency",
+            f"Idempotent: R6.4 '{label}'",
+            vm.call_func("RedactSecrets", out_r64),
+            out_r64,
+        )
+
+    r64_cookie_cases = [
+        (
+            "Cookie value with closing brace",
+            "Cookie: session=abc}def; other=1",
+            "Cookie: [REDACTED]",
+            ["abc", "def"],
+        ),
+        (
+            "Cookie value with closing bracket",
+            "Cookie: session=abc]def; Path=/",
+            "Cookie: [REDACTED]",
+            ["abc", "def"],
+        ),
+        (
+            "Cookie value with angle bracket",
+            "Cookie: session=abc>def; foo=bar",
+            "Cookie: [REDACTED]",
+            ["abc", "def"],
+        ),
+        (
+            "Set-Cookie value with closing brace",
+            "Set-Cookie: sid=abc}, x=y",
+            "Set-Cookie: [REDACTED]",
+            ["abc"],
+        ),
+        (
+            "Set-Cookie value with closing bracket",
+            "Set-Cookie: session=abc]def; Path=/; HttpOnly",
+            "Set-Cookie: [REDACTED]",
+            ["abc", "def"],
+        ),
+        (
+            "Set-Cookie value with quote after brace",
+            'Set-Cookie: sid=abc}"x"',
+            "Set-Cookie: [REDACTED]",
+            ["abc", "x"],
+        ),
+        (
+            "Cookie suffix delimiter in later cookie",
+            "Cookie: session=abc; other=def}ghi",
+            "Cookie: [REDACTED]",
+            ["def", "ghi"],
+        ),
+        (
+            "Cookie value preserves following line",
+            "Cookie: session=abc}def\nnext line",
+            "Cookie: [REDACTED]\nnext line",
+            ["abc", "def"],
+        ),
+        (
+            "Cookie plain value remains fully redacted",
+            "Cookie: session=secretcookie123",
+            "Cookie: [REDACTED]",
+            ["secretcookie123"],
+        ),
+    ]
+    for label, inp, expected, forbidden in r64_cookie_cases:
+        vm.reset()
+        out_r64_cookie = vm.call_func("RedactSecrets", inp)
+        leaked_r64_cookie = [s for s in forbidden if s in out_r64_cookie]
+        suite.check(
+            "R6.4-CookieDelimiters",
+            f"R6.4 Cookie delimiter: {label}",
+            out_r64_cookie == expected and len(leaked_r64_cookie) == 0,
+            f"expected={expected!r}, actual={out_r64_cookie!r}, leaked={leaked_r64_cookie}",
+        )
+        suite.eq(
+            "R6.4-CookieDelimiters-Idempotency",
+            f"Idempotent: R6.4 '{label}'",
+            vm.call_func("RedactSecrets", out_r64_cookie),
+            out_r64_cookie,
+        )
+
+    benign_r64_cases = [
+        'plain text with } ] > and "quoted" remains',
+        "The browser stored a cookie jar value",
+    ]
+    for benign in benign_r64_cases:
+        vm.reset()
+        suite.eq(
+            "R6.4-NonSecret",
+            f"R6.4 benign text unchanged: {benign!r}",
+            vm.call_func("RedactSecrets", benign),
+            benign,
+        )
+
     vm.reset()
     d2_empty_expected = 'Authorization: Bearer token=""'
     out_d2_empty = vm.call_func("RedactSecrets", d2_empty_expected)
